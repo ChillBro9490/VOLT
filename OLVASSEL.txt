@@ -1,0 +1,23 @@
+VOLT — a saját Windows-programod
+=================================
+
+Ez nem weboldal. A gépeden fut, és csak azt módosítja, amire rányomsz.
+A Windows Védelmet, a tűzfalat, a SmartScreen-t, a Windows Update-et és a BIOS-t nem nyúlja.
+
+Indítás
+-------
+1. Csomagold ki a letöltött zipet az Asztalra.
+2. Ha a Windows letöltés után blokkolja: jobb klikk a zipre, Tulajdonságok,
+   pipa az Engedélyezés mezőbe, majd Alkalmaz. Utána csomagold ki újra.
+3. Kattints kétszer a VOLT.bat fájlra. Az UAC kérdésre válaszolj Igennel.
+   Ha nem indul: jobb klikk, Futtatás rendszergazdaként.
+4. A VOLT.ps1-t nem kell külön megnyitni. A bat indítja.
+
+Használat
+---------
+1. Először „A géped” oldalon készíts visszaállítási pontot.
+2. Csak azt kapcsold be, amit értesz. Mindennek van Vissza gombja.
+3. A „Mindet vissza” gomb minden VOLT által mentett állítást visszaad.
+4. A GPU-ütemezés csak a gép újraindítása után változik.
+
+Windows 10 és Windows 11.
