@@ -100,7 +100,13 @@ function Write-Reg([string]$path, [string]$name, $value, [string]$kind) {
   $key = Open-HiveKey $path $true
   try {
     switch ($kind) {
-      'DWord' { $key.SetValue($name, [int]([uint32]$value), 'DWord') }
+      'DWord' {
+        $n = [int64]$value
+        if ($n -lt 0) { $n += 4294967296 }
+        $u = [uint32]($n -band 4294967295)
+        $signed = [System.BitConverter]::ToInt32([System.BitConverter]::GetBytes($u), 0)
+        $key.SetValue($name, $signed, [Microsoft.Win32.RegistryValueKind]::DWord)
+      }
       'QWord' { $key.SetValue($name, [int64]$value, 'QWord') }
       'ExpandString' { $key.SetValue($name, [string]$value, 'ExpandString') }
       default { $key.SetValue($name, [string]$value, 'String') }
