@@ -1,7 +1,6 @@
-﻿# VOLT 1.0 — saját Windows-hangoló. Nem kapcsol ki vedelmet, tuzfalat, frissitest.
+﻿# VOLT 2.0 — saját Windows-hangoló
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
-
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -10,21 +9,18 @@ try {
 using System;
 using System.Runtime.InteropServices;
 public static class VoltNative {
-  [DllImport("user32.dll")]
-  public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll", SetLastError=true)]
   public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, uint[] pvParam, uint fWinIni);
+  [DllImport("ntdll.dll")]
+  public static extern uint NtSetTimerResolution(uint desired, bool set, out uint current);
 }
 "@
   [VoltNative]::SetProcessDPIAware() | Out-Null
 } catch {}
 
-function Show-Info([string]$text) {
-  [System.Windows.Forms.MessageBox]::Show($text, 'VOLT', 'OK', 'Information') | Out-Null
-}
-function Show-Warn([string]$text) {
-  [System.Windows.Forms.MessageBox]::Show($text, 'VOLT', 'OK', 'Warning') | Out-Null
-}
+function Show-Info([string]$text) { [System.Windows.Forms.MessageBox]::Show($text, 'VOLT', 'OK', 'Information') | Out-Null }
+function Show-Warn([string]$text) { [System.Windows.Forms.MessageBox]::Show($text, 'VOLT', 'OK', 'Warning') | Out-Null }
 function Confirm-Ask([string]$text) {
   $r = [System.Windows.Forms.MessageBox]::Show($text, 'VOLT', 'YesNo', 'Question')
   return $r -eq [System.Windows.Forms.DialogResult]::Yes
@@ -36,9 +32,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
   try {
     $arg = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`""
     Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $arg -Verb RunAs
-  } catch {
-    Show-Warn "A VOLT csak rendszergazdaként tud módosítani a gépeden. Az UAC ablakban válaszd az Igen-t."
-  }
+  } catch { Show-Warn "A VOLT csak rendszergazdaként tud a gépedhez nyúlni. Az UAC ablakban válaszd az Igent." }
   exit
 }
 
@@ -50,14 +44,10 @@ function ConvertTo-Hashtable($obj) {
   if ($null -eq $obj) { return $null }
   if ($obj -is [string] -or $obj -is [ValueType]) { return $obj }
   if ($obj -is [System.Collections.IDictionary]) {
-    $h = @{}
-    foreach ($k in @($obj.Keys)) { $h[[string]$k] = ConvertTo-Hashtable $obj[$k] }
-    return $h
+    $h = @{}; foreach ($k in @($obj.Keys)) { $h[[string]$k] = ConvertTo-Hashtable $obj[$k] }; return $h
   }
   if ($obj -is [System.Management.Automation.PSCustomObject]) {
-    $h = @{}
-    foreach ($p in $obj.PSObject.Properties) { $h[[string]$p.Name] = ConvertTo-Hashtable $p.Value }
-    return $h
+    $h = @{}; foreach ($p in $obj.PSObject.Properties) { $h[[string]$p.Name] = ConvertTo-Hashtable $p.Value }; return $h
   }
   if ($obj -is [System.Collections.IEnumerable]) {
     $list = New-Object System.Collections.Generic.List[object]
@@ -66,138 +56,88 @@ function ConvertTo-Hashtable($obj) {
   }
   return $obj
 }
-
 function Get-State {
-  if (-not (Test-Path -LiteralPath $StateFile)) { return @{ tweaks = @{} } }
+  if (-not (Test-Path -LiteralPath $StateFile)) { return @{ tweaks = @{}; watch = @() } }
   try {
     $json = [System.IO.File]::ReadAllText($StateFile)
-    if ([string]::IsNullOrWhiteSpace($json)) { return @{ tweaks = @{} } }
+    if ([string]::IsNullOrWhiteSpace($json)) { return @{ tweaks = @{}; watch = @() } }
     $ht = ConvertTo-Hashtable ($json | ConvertFrom-Json)
-    if ($null -eq $ht -or -not ($ht -is [System.Collections.IDictionary])) { return @{ tweaks = @{} } }
+    if ($null -eq $ht) { return @{ tweaks = @{}; watch = @() } }
     if (-not $ht.Contains('tweaks') -or $null -eq $ht['tweaks']) { $ht['tweaks'] = @{} }
+    if (-not $ht.Contains('watch') -or $null -eq $ht['watch']) { $ht['watch'] = @() }
+    elseif ($ht['watch'] -is [string]) { $ht['watch'] = @($ht['watch']) }
     foreach ($key in @($ht['tweaks'].Keys)) {
       $t = $ht['tweaks'][$key]
       if ($null -eq $t) { continue }
       $entries = $t['entries']
-      if ($null -eq $entries) {
-        $t['entries'] = @()
-      } elseif ($entries -is [System.Collections.IDictionary]) {
-        $t['entries'] = @($entries)
-      }
+      if ($null -eq $entries) { $t['entries'] = @() }
+      elseif ($entries -is [System.Collections.IDictionary]) { $t['entries'] = @($entries) }
     }
     return $ht
-  } catch {
-    return @{ tweaks = @{} }
-  }
+  } catch { return @{ tweaks = @{}; watch = @() } }
 }
-
 function Set-State($state) {
   $json = $state | ConvertTo-Json -Depth 12
   [System.IO.File]::WriteAllText($StateFile, $json, (New-Object System.Text.UTF8Encoding $false))
 }
-
-function Get-Tweak([string]$id) {
-  $state = Get-State
-  if ($state.tweaks.Contains($id)) { return $state.tweaks[$id] }
-  return $null
-}
-
+function Get-Tweak([string]$id) { $s = Get-State; if ($s.tweaks.Contains($id)) { return $s.tweaks[$id] }; return $null }
 function Open-HiveKey([string]$path, [bool]$writable) {
-  if ($path -notmatch '^(HKCU|HKLM):\\(.+)$') { throw "Rossz utvonal: $path" }
+  if ($path -notmatch '^(HKCU|HKLM):\\(.+)$') { throw "Rossz útvonal: $path" }
   $hive = if ($Matches[1] -eq 'HKCU') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
-  $sub = $Matches[2]
-  if ($writable) { return $hive.CreateSubKey($sub) }
-  return $hive.OpenSubKey($sub, $false)
+  if ($writable) { return $hive.CreateSubKey($Matches[2]) }
+  return $hive.OpenSubKey($Matches[2], $false)
 }
-
 function Read-Reg([string]$path, [string]$name) {
   $key = $null
   try { $key = Open-HiveKey $path $false } catch { return @{ existed = $false } }
   if ($null -eq $key) { return @{ existed = $false } }
   try {
-    $names = @($key.GetValueNames())
-    if ($names -notcontains $name) { return @{ existed = $false } }
-    return @{
-      existed = $true
-      value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-      kind = $key.GetValueKind($name).ToString()
-    }
+    if (@($key.GetValueNames()) -notcontains $name) { return @{ existed = $false } }
+    return @{ existed = $true; value = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames'); kind = $key.GetValueKind($name).ToString() }
   } finally { $key.Close() }
 }
-
 function Write-Reg([string]$path, [string]$name, $value, [string]$kind) {
   $key = Open-HiveKey $path $true
   try {
     switch ($kind) {
-      'DWord' {
-        $dword = [int]([uint32]$value)
-        $key.SetValue($name, $dword, [Microsoft.Win32.RegistryValueKind]::DWord)
-      }
-      'QWord' { $key.SetValue($name, [int64]$value, [Microsoft.Win32.RegistryValueKind]::QWord) }
-      'ExpandString' { $key.SetValue($name, [string]$value, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
-      default { $key.SetValue($name, [string]$value, [Microsoft.Win32.RegistryValueKind]::String) }
+      'DWord' { $key.SetValue($name, [int]([uint32]$value), 'DWord') }
+      'QWord' { $key.SetValue($name, [int64]$value, 'QWord') }
+      'ExpandString' { $key.SetValue($name, [string]$value, 'ExpandString') }
+      default { $key.SetValue($name, [string]$value, 'String') }
     }
   } finally { $key.Close() }
 }
-
 function Remove-Reg([string]$path, [string]$name) {
-  $key = $null
-  try { $key = Open-HiveKey $path $true } catch { return }
+  $key = $null; try { $key = Open-HiveKey $path $true } catch { return }
   if ($null -eq $key) { return }
-  try {
-    if (@($key.GetValueNames()) -contains $name) { $key.DeleteValue($name, $false) }
-  } finally { $key.Close() }
+  try { if (@($key.GetValueNames()) -contains $name) { $key.DeleteValue($name, $false) } } finally { $key.Close() }
 }
-
 function Capture-Reg([string]$path, [string]$name) {
   $info = Read-Reg $path $name
-  return @{
-    path = $path
-    name = $name
-    existed = [bool]$info.existed
-    kind = $(if ($info.existed) { [string]$info.kind } else { $null })
-    value = $(if ($info.existed) { $info.value } else { $null })
-  }
+  return @{ path = $path; name = $name; existed = [bool]$info.existed; kind = $(if ($info.existed) { [string]$info.kind } else { $null }); value = $(if ($info.existed) { $info.value } else { $null }) }
 }
-
 function Restore-Entries($entries) {
   foreach ($e in @($entries)) {
     if ($null -eq $e) { continue }
-    if (-not $e['existed']) {
-      Remove-Reg $e['path'] $e['name']
-    } else {
-      Write-Reg $e['path'] $e['name'] $e['value'] $e['kind']
-    }
+    if (-not $e['existed']) { Remove-Reg $e['path'] $e['name'] } else { Write-Reg $e['path'] $e['name'] $e['value'] $e['kind'] }
   }
 }
-
 function Set-OwnedTweak([string]$id, $entries, $extra) {
   $state = Get-State
   $bag = @{ applied = $true; entries = @($entries) }
-  if ($extra) {
-    foreach ($k in @($extra.Keys)) { $bag[$k] = $extra[$k] }
-  }
+  if ($extra) { foreach ($k in @($extra.Keys)) { $bag[$k] = $extra[$k] } }
   $state.tweaks[$id] = $bag
   Set-State $state
 }
-
-function Clear-Tweak([string]$id) {
-  $state = Get-State
-  if ($state.tweaks.Contains($id)) { $state.tweaks.Remove($id) }
-  Set-State $state
-}
-
+function Clear-Tweak([string]$id) { $state = Get-State; if ($state.tweaks.Contains($id)) { $state.tweaks.Remove($id) }; Set-State $state }
 function Apply-Registry([string]$id, $changes) {
   $existing = Get-Tweak $id
-  if ($existing -and $existing['applied']) {
-    throw 'Ez már be van kapcsolva. Először állítsd vissza, ha más értéket szeretnél.'
-  }
+  if ($existing -and $existing['applied']) { throw 'Ez már be van kapcsolva. Először állítsd vissza.' }
   $snap = New-Object System.Collections.Generic.List[object]
   foreach ($c in @($changes)) { $snap.Add((Capture-Reg $c.path $c.name)) }
   foreach ($c in @($changes)) { Write-Reg $c.path $c.name $c.value $c.kind }
   Set-OwnedTweak $id $snap.ToArray() $null
 }
-
 function Revert-Id([string]$id) {
   $t = Get-Tweak $id
   if ($null -eq $t -or -not $t['applied']) { throw 'Nincs mit visszaállítani.' }
@@ -207,298 +147,32 @@ function Revert-Id([string]$id) {
 
 function Get-ActiveScheme {
   $out = powercfg.exe /getactivescheme | Out-String
-  $guid = $null
-  $name = 'ismeretlen'
+  $guid = $null; $name = 'ismeretlen'
   if ($out -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $guid = $Matches[1] }
   if ($out -match '\((.+)\)') { $name = $Matches[1].Trim() }
   return @{ guid = $guid; name = $name }
 }
-
 function Resolve-Scheme([string]$guid) {
   $list = powercfg.exe /list | Out-String
   if ($list -match $guid) { return $guid }
   $out = powercfg.exe -duplicatescheme $guid | Out-String
-  $matches = [regex]::Matches($out, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
-  if ($matches.Count -gt 0) { return $matches[$matches.Count - 1].Value }
+  $m = [regex]::Matches($out, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+  if ($m.Count -gt 0) { return $m[$m.Count - 1].Value }
   throw 'Ez az energiaséma nem érhető el ezen a Windows-on.'
 }
-
 function Set-MouseAccel([int]$t1, [int]$t2, [int]$speed) {
   Write-Reg 'HKCU:\Control Panel\Mouse' 'MouseSpeed' "$speed" 'String'
   Write-Reg 'HKCU:\Control Panel\Mouse' 'MouseThreshold1' "$t1" 'String'
   Write-Reg 'HKCU:\Control Panel\Mouse' 'MouseThreshold2' "$t2" 'String'
-  $arr = [uint32[]]@([uint32]$t1, [uint32]$t2, [uint32]$speed)
-  [VoltNative]::SystemParametersInfo(4, 0, $arr, 3) | Out-Null
+  [VoltNative]::SystemParametersInfo(4, 0, [uint32[]]@([uint32]$t1, [uint32]$t2, [uint32]$speed), 3) | Out-Null
 }
-
-function Get-MachineInfo {
-  $os = Get-CimInstance Win32_OperatingSystem
-  $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-  $cs = Get-CimInstance Win32_ComputerSystem
-  $gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1
-  $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-  $scheme = Get-ActiveScheme
-  return @(
-    "Gep: $($cs.Manufacturer) $($cs.Model)",
-    "Rendszer: $($os.Caption) $($os.OSArchitecture)",
-    "Processzor: $($cpu.Name)",
-    "Memoria: $ram GB",
-    "Videokartya: $($gpu.Name)",
-    "Energiaséma: $($scheme.name)"
-  )
-}
-
-$script:LogBox = $null
-function Write-Log([string]$msg) {
-  $line = '{0:HH:mm:ss}  {1}' -f (Get-Date), $msg
-  if ($script:LogBox) {
-    $script:LogBox.AppendText($line + [Environment]::NewLine)
-    $script:LogBox.SelectionStart = $script:LogBox.TextLength
-    $script:LogBox.ScrollToCaret()
-  }
-}
-
-function Invoke-Safe([scriptblock]$action) {
-  try {
-    & $action
-  } catch {
-    $m = $_.Exception.Message
-    Write-Log "Hiba: $m"
-    Show-Warn $m
-  }
-}
-
-$bg = [System.Drawing.Color]::FromArgb(18, 17, 14)
-$panel = [System.Drawing.Color]::FromArgb(28, 27, 23)
-$card = [System.Drawing.Color]::FromArgb(36, 34, 29)
-$line = [System.Drawing.Color]::FromArgb(68, 62, 52)
-$fg = [System.Drawing.Color]::FromArgb(243, 239, 230)
-$muted = [System.Drawing.Color]::FromArgb(176, 166, 148)
-$accent = [System.Drawing.Color]::FromArgb(228, 161, 90)
-$ink = [System.Drawing.Color]::FromArgb(26, 20, 12)
-$ok = [System.Drawing.Color]::FromArgb(143, 191, 138)
-
-$font = New-Object System.Drawing.Font('Segoe UI', 10)
-$fontBold = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
-$fontTitle = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
-$fontSmall = New-Object System.Drawing.Font('Segoe UI', 9)
-
-function New-FlatButton([string]$text, [bool]$primary) {
-  $b = New-Object System.Windows.Forms.Button
-  $b.Text = $text
-  $b.FlatStyle = 'Flat'
-  $b.Font = $fontBold
-  $b.Height = 36
-  $b.Width = 148
-  $b.Cursor = 'Hand'
-  $b.FlatAppearance.BorderSize = 1
-  if ($primary) {
-    $b.BackColor = $accent
-    $b.ForeColor = $ink
-    $b.FlatAppearance.BorderColor = $accent
-  } else {
-    $b.BackColor = $panel
-    $b.ForeColor = $fg
-    $b.FlatAppearance.BorderColor = $line
-  }
-  return $b
-}
-
-$script:Content = $null
-$script:PageTitle = $null
-$script:NavButtons = @{}
-
-function Build-Card($parent, [string]$title, [string]$body, [string]$status, [string]$applyText, [string]$revertText, [scriptblock]$onApply, [scriptblock]$onRevert) {
-  $box = New-Object System.Windows.Forms.Panel
-  $box.Height = 132
-  $box.BackColor = $card
-  $box.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
-  $box.Padding = New-Object System.Windows.Forms.Padding(16)
-
-  $t = New-Object System.Windows.Forms.Label
-  $t.Text = $title
-  $t.Font = $fontBold
-  $t.ForeColor = $fg
-  $t.AutoSize = $false
-  $t.Location = New-Object System.Drawing.Point(16, 12)
-  $t.Height = 22
-  $box.Controls.Add($t)
-
-  $d = New-Object System.Windows.Forms.Label
-  $d.Text = $body
-  $d.Font = $fontSmall
-  $d.ForeColor = $muted
-  $d.AutoSize = $false
-  $d.Location = New-Object System.Drawing.Point(16, 36)
-  $d.Height = 40
-  $box.Controls.Add($d)
-
-  $s = New-Object System.Windows.Forms.Label
-  $s.Text = $status
-  $s.Font = $fontSmall
-  $s.ForeColor = $ok
-  $s.AutoSize = $false
-  $s.Location = New-Object System.Drawing.Point(16, 88)
-  $s.Height = 28
-  $box.Controls.Add($s)
-
-  $apply = New-FlatButton $applyText $true
-  $apply.Anchor = 'Top,Right'
-  $revert = New-FlatButton $revertText $false
-  $revert.Anchor = 'Top,Right'
-  $doApply = $onApply
-  $doRevert = $onRevert
-  $apply.Tag = $doApply
-  $revert.Tag = $doRevert
-  if (-not [string]::IsNullOrWhiteSpace($applyText)) {
-    $apply.Add_Click($script:OnCardClick)
-  } else {
-    $apply.Visible = $false
-  }
-  if (-not [string]::IsNullOrWhiteSpace($revertText)) {
-    $revert.Add_Click($script:OnCardClick)
-  } else {
-    $revert.Visible = $false
-  }
-  $box.Controls.Add($apply)
-  $box.Controls.Add($revert)
-
-  $layout = {
-    param($sender, $e)
-    $w = $sender.Width
-    $sender.Controls[0].Width = $w - 340
-    $sender.Controls[1].Width = $w - 32
-    $sender.Controls[2].Width = [Math]::Max(80, $w - 340)
-    $applyBtn = $sender.Controls[3]
-    $revertBtn = $sender.Controls[4]
-    if ($applyBtn.Visible -and $revertBtn.Visible) {
-      $applyBtn.Location = New-Object System.Drawing.Point(($w - 164), 84)
-      $revertBtn.Location = New-Object System.Drawing.Point(($w - 320), 84)
-    } elseif ($applyBtn.Visible) {
-      $applyBtn.Location = New-Object System.Drawing.Point(($w - 164), 84)
-    } else {
-      $revertBtn.Location = New-Object System.Drawing.Point(($w - 164), 84)
-    }
-  }
-  $box.Add_SizeChanged($layout)
-  $parent.Controls.Add($box)
-  return $box
-}
-
-function Owned-Label([string]$id, [string]$live) {
-  $t = Get-Tweak $id
-  if ($t -and $t['applied']) { return "$live  ·  VOLT módosította, visszaállítható" }
-  return $live
-}
-
-function Show-Page([string]$id) {
-  $script:CurrentPage = $id
-  $script:Content.SuspendLayout()
-  $script:Content.Controls.Clear()
-  foreach ($k in @($script:NavButtons.Keys)) {
-    $btn = $script:NavButtons[$k]
-    if ($k -eq $id) { $btn.BackColor = $card; $btn.ForeColor = $accent }
-    else { $btn.BackColor = $panel; $btn.ForeColor = $fg }
-  }
-  switch ($id) {
-    'home' { Build-Home }
-    'power' { Build-Power }
-    'game' { Build-Game }
-    'feel' { Build-Feel }
-    'net' { Build-Net }
-    'clean' { Build-Clean }
-  }
-  $script:Content.ResumeLayout()
-  foreach ($c in @($script:Content.Controls)) { $c.Width = $script:Content.ClientSize.Width - 28 }
-}
-
-function Build-Home {
-  $script:PageTitle.Text = 'A géped'
-  $lines = Get-MachineInfo
-  $info = New-Object System.Windows.Forms.Label
-  $info.Text = ($lines -join [Environment]::NewLine)
-  $info.Font = $font
-  $info.ForeColor = $fg
-  $info.AutoSize = $false
-  $info.Height = 150
-  $info.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
-  $script:Content.Controls.Add($info)
-
-  $note = New-Object System.Windows.Forms.Label
-  $note.Text = "A VOLT a saját programod. Először készíts visszaállítási pontot. A Windows Védelmet, a tűzfalat, a SmartScreen-t és a Windows Update-et szándékosan nem kapcsolja ki, BIOS-t nem ír."
-  $note.Font = $fontSmall
-  $note.ForeColor = $muted
-  $note.AutoSize = $false
-  $note.Height = 52
-  $script:Content.Controls.Add($note)
-
-  Build-Card $script:Content 'Visszaállítási pont' 'Egy Windows visszaállítási pontot készít, mielőtt bármit átállítasz.' 'Ajánlott első lépés' 'Létrehozás' 'Pontok' {
-    if (-not (Confirm-Ask 'Készítsek egy visszaállítási pontot most?')) { return }
-    try { Enable-ComputerRestore -Drive "$($env:SystemDrive)\" } catch {}
-    try {
-      New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force | Out-Null
-    } catch {}
-    Checkpoint-Computer -Description 'VOLT visszaállítási pont' -RestorePointType 'MODIFY_SETTINGS'
-    Write-Log 'Visszaállítási pont kész.'
-    Show-Info 'Visszaállítási pont elkészült.'
-  } {
-    Start-Process "$env:SystemRoot\System32\rstrui.exe"
-    Write-Log 'Megnyitottam a rendszer-visszaállítást.'
-  }
-
-  Build-Card $script:Content 'Minden VOLT-módosítás vissza' 'Minden olyan állítást visszaad, amit ebből a programból kapcsoltál be.' 'A naplóban látszik, mi történt' '' 'Mindet vissza' { } {
-    if (-not (Confirm-Ask 'Visszaállítsam az összes VOLT által mentett módosítást?')) { return }
-    $state = Get-State
-    $ids = @($state.tweaks.Keys)
-    foreach ($tid in $ids) {
-      $t = $state.tweaks[$tid]
-      if ($tid -eq 'power' -and $t['previous']) {
-        powercfg.exe /setactive $t['previous'] | Out-Null
-      }
-      if ($tid -eq 'sysmain' -and $t['previous']) {
-        $mode = switch ($t['previous']) { 'Auto' { 'Automatic' } 'Disabled' { 'Disabled' } default { 'Manual' } }
-        Set-Service -Name 'SysMain' -StartupType $mode -ErrorAction SilentlyContinue
-        if ($t['previous'] -eq 'Auto') { Start-Service -Name 'SysMain' -ErrorAction SilentlyContinue }
-      }
-      Restore-Entries $t['entries']
-      if ($tid -eq 'mouse') {
-        $speed = '1'; $a = '6'; $b = '10'
-        foreach ($e in @($t['entries'])) {
-          if ($e['name'] -eq 'MouseSpeed' -and $e['existed']) { $speed = [string]$e['value'] }
-          if ($e['name'] -eq 'MouseThreshold1' -and $e['existed']) { $a = [string]$e['value'] }
-          if ($e['name'] -eq 'MouseThreshold2' -and $e['existed']) { $b = [string]$e['value'] }
-        }
-        Set-MouseAccel ([int]$a) ([int]$b) ([int]$speed)
-      }
-    }
-    Set-State @{ tweaks = @{} }
-    Write-Log 'Minden mentett VOLT-módosítás visszaállítva.'
-    Show-Info 'Visszaállítottam, amit a VOLT mentett. A GPU-ütemezés csak újraindítás után változik.'
-  }
-}
-
-function Build-Power {
-  $script:PageTitle.Text = 'Energia'
-  $scheme = Get-ActiveScheme
-  $live = "Most: $($scheme.name)"
-  Build-Card $script:Content 'Kiegyensúlyozott' 'A Windows alap energiasémája. Csendesebb, kevesebbet fogyaszt.' $live 'Ezt használom' 'Vissza' {
-    Set-PowerChoice 'balanced'
-  } { Revert-Power }
-  Build-Card $script:Content 'Nagy teljesítmény' 'A processzor kevésbé alszik el. Asztali gépen ez a szokásos játékos séma.' (Owned-Label 'power' $live) 'Ezt használom' 'Vissza' {
-    Set-PowerChoice 'high'
-  } { Revert-Power }
-  Build-Card $script:Content 'Maximális teljesítmény' 'Még kevesebb energiatakarékosság. Laptopon gyorsabban meríti az akkut.' (Owned-Label 'power' $live) 'Ezt használom' 'Vissza' {
-    Set-PowerChoice 'ultimate'
-  } { Revert-Power }
-}
-
 function Set-PowerChoice([string]$mode) {
   $names = @{ balanced = 'Kiegyensúlyozott'; high = 'Nagy teljesítmény'; ultimate = 'Maximális teljesítmény' }
   if (-not (Confirm-Ask "Átállítom az energiasémát erre: $($names[$mode])?")) { return }
   $guid = switch ($mode) {
     'balanced' { '381b4222-f694-41f0-9685-ff5bb260df2e' }
     'high' { '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' }
-    'ultimate' { 'e9a42b02-d5df-448d-aa00-03f14749eb61' }
+    default { 'e9a42b02-d5df-448d-aa00-03f14749eb61' }
   }
   $current = Get-ActiveScheme
   $owned = Get-Tweak 'power'
@@ -510,7 +184,6 @@ function Set-PowerChoice([string]$mode) {
   Set-OwnedTweak 'power' @() @{ previous = $baseline; mode = $mode }
   Write-Log "Energiaséma: $($names[$mode])"
 }
-
 function Revert-Power {
   $t = Get-Tweak 'power'
   if ($null -eq $t -or -not $t['previous']) { throw 'Nincs mentett energiaséma.' }
@@ -519,12 +192,503 @@ function Revert-Power {
   Clear-Tweak 'power'
   Write-Log 'Energiaséma visszaállítva.'
 }
+function Set-SchemeValue([string]$scheme, [string]$sub, [string]$setting, [int]$value) {
+  powercfg.exe /setacvalueindex $scheme $sub $setting $value | Out-Null
+  powercfg.exe /setdcvalueindex $scheme $sub $setting $value | Out-Null
+}
 
-function Build-Game {
-  $script:PageTitle.Text = 'Játék'
+function Find-NvidiaSmi {
+  foreach ($p in @(
+    "$env:SystemRoot\System32\nvidia-smi.exe",
+    "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+  )) { if (Test-Path -LiteralPath $p) { return $p } }
+  return $null
+}
+function Get-GpuLive {
+  $smi = Find-NvidiaSmi
+  if (-not $smi) { return $null }
+  $line = & $smi --query-gpu=name,utilization.gpu,temperature.gpu,clocks.gr,clocks.mem,power.draw,power.limit,power.max_limit --format=csv,noheader,nounits 2>$null
+  if (-not $line) { return $null }
+  $c = $line.ToString().Split(',') | ForEach-Object { $_.Trim() }
+  if ($c.Count -lt 8) { return $null }
+  return @{ name = $c[0]; util = $c[1]; temp = $c[2]; core = $c[3]; mem = $c[4]; draw = $c[5]; limit = $c[6]; max = $c[7] }
+}
+function Get-Hardware {
+  if ($script:HwCache) { return $script:HwCache }
+  $os = Get-CimInstance Win32_OperatingSystem
+  $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+  $cs = Get-CimInstance Win32_ComputerSystem
+  $gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1
+  $bios = Get-CimInstance Win32_BIOS
+  $board = Get-CimInstance Win32_BaseBoard
+  $ram = Get-CimInstance Win32_PhysicalMemory
+  $speed = ($ram | Select-Object -First 1).ConfiguredClockSpeed
+  $script:HwCache = @{
+    os = "$($os.Caption) $($os.OSArchitecture)"
+    cpu = [string]$cpu.Name
+    cores = [int]$cpu.NumberOfLogicalProcessors
+    ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+    gpu = [string]$gpu.Name
+    driver = [string]$gpu.DriverVersion
+    biosVendor = [string]$bios.Manufacturer
+    biosVer = [string]$bios.SMBIOSBIOSVersion
+    biosDate = [string]$bios.ReleaseDate
+    board = "$($board.Manufacturer) $($board.Product)"
+    ramSpeed = $speed
+    model = "$($cs.Manufacturer) $($cs.Model)"
+  }
+  return $script:HwCache
+}
+function Get-CpuPercent {
+  try { return [int](Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average } catch { return 0 }
+}
+function Get-RamPercent {
+  $os = Get-CimInstance Win32_OperatingSystem
+  if ($os.TotalVisibleMemorySize -le 0) { return 0 }
+  return [int](($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) * 100 / $os.TotalVisibleMemorySize)
+}
+
+function Add-Game($list, [string]$name, [string]$source, [string]$exe) {
+  if ([string]::IsNullOrWhiteSpace($name)) { return }
+  $key = ($name + '|' + $source).ToLower()
+  if ($script:GameSeen.Contains($key)) { return }
+  $script:GameSeen[$key] = $true
+  $proc = $null
+  if ($exe) { $proc = [System.IO.Path]::GetFileNameWithoutExtension($exe) }
+  $list.Add([pscustomobject]@{ Name = $name; Source = $source; Exe = $exe; Proc = $proc }) | Out-Null
+}
+function Find-MainExe([string]$root) {
+  if (-not (Test-Path -LiteralPath $root)) { return $null }
+  $hit = Get-ChildItem -LiteralPath $root -Filter *.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notmatch 'unins|redist|vcredist|crash|easyanticheat|battleye|unitycrash|setup|launcher' } |
+    Sort-Object Length -Descending | Select-Object -First 1
+  if ($hit) { return $hit.FullName }
+  return $null
+}
+function Get-InstalledGames {
+  $list = New-Object System.Collections.Generic.List[object]
+  $script:GameSeen = @{}
+  $steam = $null
+  try { $steam = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath } catch {}
+  if (-not $steam) { $steam = "${env:ProgramFiles(x86)}\Steam" }
+  $libs = New-Object System.Collections.Generic.List[string]
+  if ($steam) { $libs.Add($steam) }
+  $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
+  if (Test-Path -LiteralPath $vdf) {
+    $raw = Get-Content -LiteralPath $vdf -Raw
+    foreach ($m in [regex]::Matches($raw, '"path"\s+"([^"]+)"')) {
+      $libs.Add(($m.Groups[1].Value -replace '\\\\', '\'))
+    }
+  }
+  foreach ($lib in ($libs | Select-Object -Unique)) {
+    $apps = Join-Path $lib 'steamapps'
+    if (-not (Test-Path -LiteralPath $apps)) { continue }
+    Get-ChildItem -LiteralPath $apps -Filter '*.acf' -ErrorAction SilentlyContinue | ForEach-Object {
+      $t = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+      $name = $null; $dir = $null
+      if ($t -match '"name"\s+"([^"]+)"') { $name = $Matches[1] }
+      if ($t -match '"installdir"\s+"([^"]+)"') { $dir = $Matches[1] }
+      $exe = $null
+      if ($dir) { $exe = Find-MainExe (Join-Path $apps "common\$dir") }
+      Add-Game $list $name 'Steam' $exe
+    }
+  }
+  $manifests = "$env:ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
+  if (Test-Path -LiteralPath $manifests) {
+    Get-ChildItem -LiteralPath $manifests -Filter '*.item' -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        $j = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+        $exe = $null
+        if ($j.InstallLocation -and $j.LaunchExecutable) { $exe = Join-Path $j.InstallLocation $j.LaunchExecutable }
+        Add-Game $list ([string]$j.DisplayName) 'Epic' $exe
+      } catch {}
+    }
+  }
+  foreach ($root in @('C:\Riot Games', "$env:ProgramFiles\Riot Games")) {
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+      Add-Game $list $_.Name 'Riot' (Find-MainExe $_.FullName)
+    }
+  }
+  foreach ($root in @('HKLM:\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs', 'HKLM:\SOFTWARE\Ubisoft\Launcher\Installs')) {
+    if (-not (Test-Path $root)) { continue }
+    Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
+      $p = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).InstallDir
+      if ($p) { Add-Game $list ([System.IO.Path]::GetFileName($p.TrimEnd('\'))) 'Ubisoft' (Find-MainExe $p) }
+    }
+  }
+  foreach ($root in @('HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games', 'HKLM:\SOFTWARE\GOG.com\Games')) {
+    if (-not (Test-Path $root)) { continue }
+    Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
+      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+      if ($p.gameName) { Add-Game $list ([string]$p.gameName) 'GOG' (Find-MainExe ([string]$p.path)) }
+    }
+  }
+  return $list
+}
+
+function Set-GamePriority([string]$procName) {
+  if ([string]::IsNullOrWhiteSpace($procName)) { throw 'Ehhez a játékhoz nem találtam indítható programot.' }
+  $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+  if ($procs.Count -eq 0) { return $false }
+  foreach ($p in $procs) { try { $p.PriorityClass = 'High' } catch {} }
+  return $true
+}
+function Set-GameAffinity([string]$procName) {
+  $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
+  if ($procs.Count -eq 0) { return $false }
+  $bits = [math]::Min(63, [int]$env:NUMBER_OF_PROCESSORS)
+  $mask = [int64]0
+  for ($i = 0; $i -lt $bits; $i++) { $mask = $mask -bor (1L -shl $i) }
+  foreach ($p in $procs) { try { $p.ProcessorAffinity = [IntPtr]$mask } catch {} }
+  return $true
+}
+function Remember-Watch([string]$procName) {
+  if ([string]::IsNullOrWhiteSpace($procName)) { return }
+  $state = Get-State
+  $watch = @($state.watch)
+  if ($watch -notcontains $procName) { $watch += $procName }
+  $state.watch = $watch
+  Set-State $state
+}
+
+$script:LogBox = $null
+function Write-Log([string]$msg) {
+  $line = '{0:HH:mm:ss}  {1}' -f (Get-Date), $msg
+  if ($script:LogBox) {
+    $script:LogBox.AppendText($line + [Environment]::NewLine)
+    $script:LogBox.SelectionStart = $script:LogBox.TextLength
+    $script:LogBox.ScrollToCaret()
+  }
+}
+function Invoke-Safe([scriptblock]$action) {
+  try { & $action } catch { Write-Log "Hiba: $($_.Exception.Message)"; Show-Warn $_.Exception.Message }
+}
+
+$bg = [System.Drawing.Color]::FromArgb(12, 11, 18)
+$sideBg = [System.Drawing.Color]::FromArgb(16, 14, 24)
+$card = [System.Drawing.Color]::FromArgb(24, 22, 34)
+$line = [System.Drawing.Color]::FromArgb(58, 54, 78)
+$fg = [System.Drawing.Color]::FromArgb(244, 244, 247)
+$muted = [System.Drawing.Color]::FromArgb(168, 164, 184)
+$pink = [System.Drawing.Color]::FromArgb(255, 61, 134)
+$green = [System.Drawing.Color]::FromArgb(62, 224, 143)
+$violet = [System.Drawing.Color]::FromArgb(139, 124, 255)
+$ink = [System.Drawing.Color]::FromArgb(20, 12, 18)
+$font = New-Object System.Drawing.Font('Segoe UI', 10)
+$fontBold = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+$fontTitle = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.FontStyle]::Bold)
+$fontSmall = New-Object System.Drawing.Font('Segoe UI', 9)
+
+function New-Btn([string]$text, [bool]$primary) {
+  $b = New-Object System.Windows.Forms.Button
+  $b.Text = $text
+  $b.FlatStyle = 'Flat'
+  $b.Font = $fontBold
+  $b.Height = 36
+  $b.Width = 168
+  $b.Cursor = 'Hand'
+  $b.FlatAppearance.BorderSize = 1
+  if ($primary) { $b.BackColor = $pink; $b.ForeColor = $ink; $b.FlatAppearance.BorderColor = $pink }
+  else { $b.BackColor = $sideBg; $b.ForeColor = $fg; $b.FlatAppearance.BorderColor = $line }
+  return $b
+}
+
+$script:Content = $null
+$script:PageTitle = $null
+$script:NavButtons = @{}
+$script:CpuHist = @(0) * 60
+$script:Chart = $null
+$script:GameList = $null
+$script:HwLabel = $null
+$script:Orb = $null
+
+function Build-Card($parent, [string]$title, [string]$body, [string]$status, [string]$applyText, [string]$revertText, [scriptblock]$onApply, [scriptblock]$onRevert) {
+  $box = New-Object System.Windows.Forms.Panel
+  $box.Height = 118
+  $box.BackColor = $card
+  $box.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
+  $btns = New-Object System.Windows.Forms.Panel
+  $btns.Width = 188
+  $btns.Dock = 'Right'
+  $btns.BackColor = $card
+  $box.Controls.Add($btns)
+  $apply = New-Btn $applyText $true
+  $revert = New-Btn $revertText $false
+  $apply.Location = New-Object System.Drawing.Point(8, 16)
+  $revert.Location = New-Object System.Drawing.Point(8, 60)
+  if ([string]::IsNullOrWhiteSpace($applyText)) { $apply.Visible = $false } else { $apply.Tag = $onApply; $apply.Add_Click($script:OnCardClick) }
+  if ([string]::IsNullOrWhiteSpace($revertText)) { $revert.Visible = $false } else { $revert.Tag = $onRevert; $revert.Add_Click($script:OnCardClick) }
+  $btns.Controls.Add($apply); $btns.Controls.Add($revert)
+  $t = New-Object System.Windows.Forms.Label
+  $t.Text = $title; $t.Font = $fontBold; $t.ForeColor = $fg; $t.Dock = 'Top'; $t.Height = 28; $t.Padding = New-Object System.Windows.Forms.Padding(14, 8, 8, 0)
+  $d = New-Object System.Windows.Forms.Label
+  $d.Text = $body; $d.Font = $fontSmall; $d.ForeColor = $muted; $d.Dock = 'Top'; $d.Height = 42; $d.Padding = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
+  $s = New-Object System.Windows.Forms.Label
+  $s.Text = $status; $s.Font = $fontSmall; $s.ForeColor = $green; $s.Dock = 'Top'; $s.Height = 28; $s.Padding = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
+  $box.Controls.Add($s); $box.Controls.Add($d); $box.Controls.Add($t)
+  $parent.Controls.Add($box)
+  return $box
+}
+function Owned-Label([string]$id, [string]$live) {
+  $t = Get-Tweak $id
+  if ($t -and $t['applied']) { return "$live   ·   visszaállítható" }
+  return $live
+}
+
+function Show-Page([string]$id) {
+  $script:CurrentPage = $id
+  $script:Content.SuspendLayout()
+  $script:Content.Controls.Clear()
+  $script:Chart = $null
+  $script:GameList = $null
+  foreach ($k in @($script:NavButtons.Keys)) {
+    $btn = $script:NavButtons[$k]
+    if ($k -eq $id) { $btn.BackColor = $card; $btn.ForeColor = $pink } else { $btn.BackColor = $sideBg; $btn.ForeColor = $fg }
+  }
+  switch ($id) {
+    'home' { Build-Home }
+    'power' { Build-Power }
+    'games' { Build-Games }
+    'hardware' { Build-Hardware }
+    'net' { Build-Net }
+    'bios' { Build-Bios }
+    'clean' { Build-Clean }
+  }
+  $script:Content.ResumeLayout()
+  $w = [Math]::Max(320, $script:Content.ClientSize.Width - 28)
+  foreach ($c in @($script:Content.Controls)) { $c.Width = $w }
+}
+
+function Build-Home {
+  $script:PageTitle.Text = 'A géped'
+  $hw = Get-Hardware
+  $scheme = Get-ActiveScheme
+  $info = New-Object System.Windows.Forms.Label
+  $info.Font = $font
+  $info.ForeColor = $fg
+  $info.Height = 132
+  $info.Text = @(
+    $hw.model,
+    $hw.os,
+    "Processzor: $($hw.cpu)",
+    "Memória: $($hw.ramGb) GB  ·  $($hw.ramSpeed) MHz",
+    "Videókártya: $($hw.gpu)",
+    "Energiaséma: $($scheme.name)"
+  ) -join [Environment]::NewLine
+  $script:Content.Controls.Add($info)
+
+  $script:Chart = New-Object System.Windows.Forms.Panel
+  $script:Chart.Height = 230
+  $script:Chart.BackColor = $card
+  $script:Chart.Margin = New-Object System.Windows.Forms.Padding(0, 8, 0, 10)
+  $script:Chart.Add_Paint({
+    param($sender, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = 'AntiAlias'
+    $g.Clear($card)
+    $title = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+    $g.DrawString('Processzor az utolsó percben', $title, (New-Object System.Drawing.SolidBrush($fg)), 16, 12)
+    $last = $script:CpuHist[$script:CpuHist.Count - 1]
+    $g.DrawString(("{0}%" -f $last), $font, (New-Object System.Drawing.SolidBrush($violet)), ($sender.Width - 70), 14)
+    $left = 16; $top = 48; $w = [Math]::Max(40, $sender.Width - 32); $h = 160
+    $pen = New-Object System.Drawing.Pen($line, 1)
+    $g.DrawLine($pen, $left, ($top + $h), ($left + $w), ($top + $h))
+    $pts = New-Object System.Collections.Generic.List[System.Drawing.Point]
+    $n = $script:CpuHist.Count
+    for ($i = 0; $i -lt $n; $i++) {
+      $x = $left + [int]($i * $w / [Math]::Max(1, $n - 1))
+      $y = $top + $h - [int](([double]$script:CpuHist[$i] / 100.0) * $h)
+      $pts.Add((New-Object System.Drawing.Point($x, $y))) | Out-Null
+    }
+    if ($pts.Count -gt 1) {
+      $g.DrawLines((New-Object System.Drawing.Pen($violet, 2)), $pts.ToArray())
+    }
+  })
+  $script:Content.Controls.Add($script:Chart)
+
+  $row = New-Object System.Windows.Forms.Panel
+  $row.Height = 180
+  $row.BackColor = $bg
+  $row.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
+  $script:Orb = New-Object System.Windows.Forms.Button
+  $script:Orb.Size = New-Object System.Drawing.Size(150, 150)
+  $script:Orb.Location = New-Object System.Drawing.Point(8, 10)
+  $script:Orb.FlatStyle = 'Flat'
+  $script:Orb.Font = $fontBold
+  $script:Orb.Cursor = 'Hand'
   $gm = Read-Reg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled'
-  $gmText = if ($gm.existed -and [int]$gm.value -eq 1) { 'Játékmód: be' } else { 'Játékmód: ki vagy alap' }
-  Build-Card $script:Content 'Windows játékmód' 'A Windows saját játékmódja. Játék közben a háttérfeladatokat hátrébb sorolja.' (Owned-Label 'gamemode' $gmText) 'Bekapcsol' 'Vissza' {
+  $on = $gm.existed -and [int]$gm.value -eq 1
+  $script:Orb.Text = $(if ($on) { "Játékmód`r`nbe" } else { "Játékmód`r`nki" })
+  $script:Orb.BackColor = $card
+  $script:Orb.ForeColor = $(if ($on) { $green } else { $muted })
+  $script:Orb.FlatAppearance.BorderColor = $(if ($on) { $green } else { $line })
+  $script:Orb.FlatAppearance.BorderSize = 3
+  $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+  $path.AddEllipse(0, 0, 148, 148)
+  $script:Orb.Region = New-Object System.Drawing.Region($path)
+  $script:Orb.Add_Click({
+    Invoke-Safe { Toggle-GameMode }
+    if ($script:Content) { $script:Content.BeginInvoke([action]{ Show-Page 'home' }) }
+  })
+  $row.Controls.Add($script:Orb)
+  $hint = New-Object System.Windows.Forms.Label
+  $hint.Location = New-Object System.Drawing.Point(180, 28)
+  $hint.Size = New-Object System.Drawing.Size(520, 120)
+  $hint.Font = $font
+  $hint.ForeColor = $muted
+  $hint.Text = "A kör a Windows játékmódját kapcsolja. A Játékok oldalon a VOLT megkeresi a telepített játékokat, és futás közben magas prioritást ad nekik. A BIOS oldal a firmware adatait mutatja, és a Windows felől állítja maximumra a processzort."
+  $row.Controls.Add($hint)
+  $script:Content.Controls.Add($row)
+
+  Build-Card $script:Content 'Visszaállítási pont' 'Mielőtt bármit átállítasz, készíts egy Windows visszaállítási pontot.' 'Ajánlott első lépés' 'Létrehozás' 'Pontok' {
+    if (-not (Confirm-Ask 'Készítsek egy visszaállítási pontot most?')) { return }
+    try { Enable-ComputerRestore -Drive "$($env:SystemDrive)\" } catch {}
+    try { New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force | Out-Null } catch {}
+    Checkpoint-Computer -Description 'VOLT visszaállítási pont' -RestorePointType 'MODIFY_SETTINGS'
+    Write-Log 'Visszaállítási pont kész.'
+    Show-Info 'Visszaállítási pont elkészült.'
+  } { Start-Process "$env:SystemRoot\System32\rstrui.exe"; Write-Log 'Megnyitottam a rendszer-visszaállítást.' }
+
+  Build-Card $script:Content 'Minden VOLT-módosítás vissza' 'Minden mentett állítást visszaad, a figyelt játékok prioritását is leveszi.' 'A naplóban látszik, mi történt' '' 'Mindet vissza' { } { Restore-AllVolt }
+}
+
+function Toggle-GameMode {
+  $gm = Read-Reg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled'
+  $on = $gm.existed -and [int]$gm.value -eq 1
+  if ($on) {
+    if ((Get-Tweak 'gamemode') -and (Get-Tweak 'gamemode')['applied']) { Revert-Id 'gamemode' }
+    else { Write-Reg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 0 'DWord' }
+    Write-Log 'Játékmód kikapcsolva.'
+  } else {
+    Apply-Registry 'gamemode' @(
+      @{ path = 'HKCU:\Software\Microsoft\GameBar'; name = 'AutoGameModeEnabled'; kind = 'DWord'; value = 1 },
+      @{ path = 'HKCU:\Software\Microsoft\GameBar'; name = 'AllowAutoGameMode'; kind = 'DWord'; value = 1 }
+    )
+    Write-Log 'Játékmód bekapcsolva.'
+  }
+}
+function Restore-AllVolt {
+  if (-not (Confirm-Ask 'Visszaállítsam az összes VOLT által mentett módosítást?')) { return }
+  $state = Get-State
+  foreach ($tid in @($state.tweaks.Keys)) {
+    $t = $state.tweaks[$tid]
+    if ($tid -eq 'power' -and $t['previous']) { powercfg.exe /setactive $t['previous'] | Out-Null }
+    if ($tid -eq 'sysmain' -and $t['previous']) {
+      $mode = switch ($t['previous']) { 'Auto' { 'Automatic' } 'Disabled' { 'Disabled' } default { 'Manual' } }
+      Set-Service -Name 'SysMain' -StartupType $mode -ErrorAction SilentlyContinue
+      if ($t['previous'] -eq 'Auto') { Start-Service -Name 'SysMain' -ErrorAction SilentlyContinue }
+    }
+    Restore-Entries $t['entries']
+    if ($tid -eq 'mouse') {
+      $speed = '1'; $a = '6'; $b = '10'
+      foreach ($e in @($t['entries'])) {
+        if ($e['name'] -eq 'MouseSpeed' -and $e['existed']) { $speed = [string]$e['value'] }
+        if ($e['name'] -eq 'MouseThreshold1' -and $e['existed']) { $a = [string]$e['value'] }
+        if ($e['name'] -eq 'MouseThreshold2' -and $e['existed']) { $b = [string]$e['value'] }
+      }
+      Set-MouseAccel ([int]$a) ([int]$b) ([int]$speed)
+    }
+  }
+  $state = Get-State
+  $state.tweaks = @{}
+  $state.watch = @()
+  Set-State $state
+  Write-Log 'Minden mentett VOLT-módosítás visszaállítva.'
+  Show-Info 'Visszaállítottam. A GPU-ütemezés és a fogyasztási plafon újraindítás vagy a Vissza gomb után változik.'
+}
+
+function Build-Power {
+  $script:PageTitle.Text = 'Energia'
+  $scheme = Get-ActiveScheme
+  $live = "Most: $($scheme.name)"
+  Build-Card $script:Content 'Kiegyensúlyozott' 'A Windows alap sémája. Csendesebb, kevesebbet fogyaszt.' $live 'Ezt használom' 'Vissza' { Set-PowerChoice 'balanced' } { Revert-Power }
+  Build-Card $script:Content 'Nagy teljesítmény' 'A processzor kevésbé alszik el.' (Owned-Label 'power' $live) 'Ezt használom' 'Vissza' { Set-PowerChoice 'high' } { Revert-Power }
+  Build-Card $script:Content 'Maximális teljesítmény' 'Laptopon gyorsabban meríti az akkut.' (Owned-Label 'power' $live) 'Ezt használom' 'Vissza' { Set-PowerChoice 'ultimate' } { Revert-Power }
+  Build-Card $script:Content 'Processzor a plafonon' 'A minimum és a maximum is 100%, a magok nem parkolnak le, a boost agresszív. Ez nem BIOS-os túlhajtás. Visszavenni az Energia oldalon tudod, a korábbi sémával.' (Owned-Label 'cpumax' 'Windows energia') 'Maximum' '' { Enable-CpuMax } { }
+}
+
+function Enable-CpuMax {
+  if (-not (Confirm-Ask 'A processzort Windows felől maximumra állítsam? Melegebb lesz, és többet fogyaszt.')) { return }
+  $current = Get-ActiveScheme
+  $owned = Get-Tweak 'power'
+  $baseline = $current.guid
+  if ($owned -and $owned['previous']) { $baseline = $owned['previous'] }
+  $target = Resolve-Scheme '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+  Set-SchemeValue $target 'sub_processor' 'PROCTHROTTLEMIN' 100
+  Set-SchemeValue $target 'sub_processor' 'PROCTHROTTLEMAX' 100
+  Set-SchemeValue $target 'sub_processor' 'CPMINCORES' 100
+  Set-SchemeValue $target 'sub_processor' 'PERFBOOSTMODE' 2
+  Set-SchemeValue $target 'sub_processor' 'SYSCOOLPOL' 1
+  powercfg.exe /setactive $target | Out-Null
+  Set-OwnedTweak 'power' @() @{ previous = $baseline; mode = 'high' }
+  Set-OwnedTweak 'cpumax' @() @{ previous = $baseline }
+  Write-Log 'Processzor Windows felől maximumon.'
+}
+
+function Build-Games {
+  $script:PageTitle.Text = 'Játékok'
+  $bar = New-Object System.Windows.Forms.Panel
+  $bar.Height = 52
+  $scan = New-Btn 'Keresés' $true
+  $scan.Location = New-Object System.Drawing.Point(0, 6)
+  $prio = New-Btn 'Magas prioritás' $false
+  $prio.Location = New-Object System.Drawing.Point(180, 6)
+  $aff = New-Btn 'Minden mag' $false
+  $aff.Location = New-Object System.Drawing.Point(360, 6)
+  $watch = New-Btn 'Figyelés' $false
+  $watch.Location = New-Object System.Drawing.Point(540, 6)
+  $scan.Add_Click({ Invoke-Safe { Fill-Games $true } })
+  $prio.Add_Click({ Invoke-Safe { Act-OnSelected { param($g) $ok = Set-GamePriority $g.Proc; Remember-Watch $g.Proc; if (-not $ok) { Write-Log "$($g.Name) most nem fut. Ha elindítod, a VOLT magasra veszi." } else { Write-Log "$($g.Name) prioritása magas." } } } })
+  $aff.Add_Click({ Invoke-Safe { Act-OnSelected { param($g) if (Set-GameAffinity $g.Proc) { Write-Log "$($g.Name) minden logikai magot használhat." } else { Write-Log "$($g.Name) most nem fut." } } } })
+  $watch.Add_Click({ Invoke-Safe { Act-OnSelected { param($g) Remember-Watch $g.Proc; Write-Log "$($g.Name) figyelve. Indítás után magas prioritást kap." } } })
+  $bar.Controls.AddRange(@($scan, $prio, $aff, $watch))
+  $script:Content.Controls.Add($bar)
+  $script:GameList = New-Object System.Windows.Forms.ListView
+  $script:GameList.View = 'Details'
+  $script:GameList.FullRowSelect = $true
+  $script:GameList.MultiSelect = $true
+  $script:GameList.Height = 420
+  $script:GameList.BackColor = $card
+  $script:GameList.ForeColor = $fg
+  $script:GameList.BorderStyle = 'None'
+  $script:GameList.Font = $font
+  [void]$script:GameList.Columns.Add('Játék', 280)
+  [void]$script:GameList.Columns.Add('Honnan', 90)
+  [void]$script:GameList.Columns.Add('Program', 360)
+  $script:Content.Controls.Add($script:GameList)
+  if ($script:Games) { Fill-Games $false } else { Fill-Games $true }
+}
+function Act-OnSelected([scriptblock]$action) {
+  if (-not $script:GameList -or $script:GameList.SelectedItems.Count -eq 0) { throw 'Jelölj ki legalább egy játékot.' }
+  foreach ($item in @($script:GameList.SelectedItems)) { & $action $item.Tag }
+}
+function Fill-Games([bool]$rescan) {
+  if ($rescan -or -not $script:Games) {
+    Write-Log 'Játékok keresése...'
+    $script:Games = @(Get-InstalledGames)
+    Write-Log ("{0} játékot találtam." -f $script:Games.Count)
+  }
+  if (-not $script:GameList) { return }
+  $script:GameList.Items.Clear()
+  foreach ($g in $script:Games) {
+    $item = New-Object System.Windows.Forms.ListViewItem($g.Name)
+    [void]$item.SubItems.Add($g.Source)
+    $exeName = if ($g.Exe) { [System.IO.Path]::GetFileName($g.Exe) } else { 'nincs exe' }
+    [void]$item.SubItems.Add($exeName)
+    $item.Tag = $g
+    $item.ForeColor = $fg
+    [void]$script:GameList.Items.Add($item)
+  }
+}
+
+function Build-Hardware {
+  $script:PageTitle.Text = 'Hardver'
+  $hw = Get-Hardware
+  $live = "$($hw.gpu)  ·  meghajtó $($hw.driver)"
+  $gm = Read-Reg 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled'
+  $gmText = if ($gm.existed -and [int]$gm.value -eq 1) { 'Játékmód: be' } else { 'Játékmód: ki' }
+  Build-Card $script:Content 'Windows játékmód' 'Játék közben a háttérfeladatokat hátrébb sorolja.' (Owned-Label 'gamemode' $gmText) 'Bekapcsol' 'Vissza' {
     if (-not (Confirm-Ask 'Bekapcsoljam a Windows játékmódot?')) { return }
     Apply-Registry 'gamemode' @(
       @{ path = 'HKCU:\Software\Microsoft\GameBar'; name = 'AutoGameModeEnabled'; kind = 'DWord'; value = 1 },
@@ -532,47 +696,26 @@ function Build-Game {
     )
     Write-Log 'Játékmód bekapcsolva.'
   } { Revert-Id 'gamemode'; Write-Log 'Játékmód visszaállítva.' }
-
   $dvr = Read-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled'
   $dvrText = if ($dvr.existed -and [int]$dvr.value -eq 0) { 'Háttérfelvétel: ki' } else { 'Háttérfelvétel: alap' }
-  Build-Card $script:Content 'Xbox háttérfelvétel ki' 'Kikapcsolja a háttérben futó játékfelvételt. A Windows Védelmet nem érinti.' (Owned-Label 'gamedvr' $dvrText) 'Kikapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Kikapcsoljam a háttérben futó játékfelvételt?')) { return }
+  Build-Card $script:Content 'Xbox háttérfelvétel ki' 'A védelmet nem érinti.' (Owned-Label 'gamedvr' $dvrText) 'Kikapcsol' 'Vissza' {
     Apply-Registry 'gamedvr' @(
       @{ path = 'HKCU:\System\GameConfigStore'; name = 'GameDVR_Enabled'; kind = 'DWord'; value = 0 },
       @{ path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR'; name = 'AppCaptureEnabled'; kind = 'DWord'; value = 0 }
     )
     Write-Log 'Háttérfelvétel kikapcsolva.'
   } { Revert-Id 'gamedvr'; Write-Log 'Háttérfelvétel visszaállítva.' }
-
-  Build-Card $script:Content 'Teljes képernyős optimalizálás' 'A Windows ne írja felül a játék saját teljes képernyős módját. Új játék indításakor érvényesül.' (Owned-Label 'fse' 'Játékonként eltérő') 'Kikapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Állítsuk a teljes képernyős viselkedést a játék saját módjára?')) { return }
-    Apply-Registry 'fse' @(
-      @{ path = 'HKCU:\System\GameConfigStore'; name = 'GameDVR_FSEBehaviorMode'; kind = 'DWord'; value = 2 },
-      @{ path = 'HKCU:\System\GameConfigStore'; name = 'GameDVR_HonorUserFSEBehaviorMode'; kind = 'DWord'; value = 1 }
-    )
-    Write-Log 'Teljes képernyős viselkedés átállítva.'
-  } { Revert-Id 'fse'; Write-Log 'Teljes képernyős viselkedés visszaállítva.' }
-
-  $hw = Read-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode'
-  $hwText = if ($hw.existed -and [int]$hw.value -eq 2) { 'GPU-ütemezés: be (újraindítás kellhet)' } else { 'GPU-ütemezés: ki vagy alap' }
-  Build-Card $script:Content 'Hardveres GPU-ütemezés' 'A videókártya ütemezi a saját munkáját. Csak újraindítás után látod a hatást.' (Owned-Label 'gpu' $hwText) 'Bekapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Bekapcsoljam a hardveres GPU-ütemezést? Utána újra kell indítani a gépet.')) { return }
-    Apply-Registry 'gpu' @(
-      @{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; name = 'HwSchMode'; kind = 'DWord'; value = 2 }
-    )
-    Write-Log 'GPU-ütemezés bekapcsolva. Újraindítás kell.'
-    Show-Info 'Bekapcsoltam. Indítsd újra a gépet, hogy érvényesüljön.'
-  } { Revert-Id 'gpu'; Write-Log 'GPU-ütemezés visszaállítva. Újraindítás kell.'; Show-Info 'Visszaállítottam. Indítsd újra a gépet.' }
-}
-
-function Build-Feel {
-  $script:PageTitle.Text = 'Érzet'
+  Build-Card $script:Content '0,5 ms időzítő' 'Amíg a VOLT fut, a rendszeridőzítő 0,5 ms. Kilépéskor visszaáll.' $(if ($script:TimerOn) { 'Most: 0,5 ms' } else { 'Most: Windows alap' }) 'Bekapcsol' 'Ki' {
+    $script:TimerOn = $true
+    $cur = [uint32]0
+    [VoltNative]::NtSetTimerResolution(5000, $true, [ref]$cur) | Out-Null
+    Write-Log 'Időzítő 0,5 ms, amíg a VOLT nyitva van.'
+  } { $script:TimerOn = $false; $cur = [uint32]0; [VoltNative]::NtSetTimerResolution(5000, $false, [ref]$cur) | Out-Null; Write-Log 'Időzítő visszaállítva.' }
   $ms = Read-Reg 'HKCU:\Control Panel\Mouse' 'MouseSpeed'
-  $mouseText = if ($ms.existed -and [string]$ms.value -eq '0') { 'Egérgyorsítás: ki' } else { 'Egérgyorsítás: be vagy alap' }
-  Build-Card $script:Content 'Egérgyorsítás ki' 'A kurzor távolsága nem függ a mozgás sebességétől. Célzáshoz ezt szokás kikapcsolni.' (Owned-Label 'mouse' $mouseText) 'Kikapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Kikapcsoljam az egérgyorsítást?')) { return }
+  $mouseText = if ($ms.existed -and [string]$ms.value -eq '0') { 'Egérgyorsítás: ki' } else { 'Egérgyorsítás: be' }
+  Build-Card $script:Content 'Egérgyorsítás ki' 'A kurzor távolsága nem függ a sebességtől.' (Owned-Label 'mouse' $mouseText) 'Kikapcsol' 'Vissza' {
     $existing = Get-Tweak 'mouse'
-    if ($existing -and $existing['applied']) { throw 'Már ki van kapcsolva. Először állítsd vissza.' }
+    if ($existing -and $existing['applied']) { throw 'Már ki van kapcsolva.' }
     $snap = @(
       (Capture-Reg 'HKCU:\Control Panel\Mouse' 'MouseSpeed'),
       (Capture-Reg 'HKCU:\Control Panel\Mouse' 'MouseThreshold1'),
@@ -595,39 +738,146 @@ function Build-Feel {
     Clear-Tweak 'mouse'
     Write-Log 'Egérgyorsítás visszaállítva.'
   }
+  $hwSch = Read-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode'
+  $hwText = if ($hwSch.existed -and [int]$hwSch.value -eq 2) { 'GPU-ütemezés: be' } else { 'GPU-ütemezés: ki' }
+  Build-Card $script:Content 'Hardveres GPU-ütemezés' "$live Újraindítás kell." (Owned-Label 'gpu' $hwText) 'Bekapcsol' 'Vissza' {
+    if (-not (Confirm-Ask 'Bekapcsoljam a hardveres GPU-ütemezést? Utána újra kell indítani a gépet.')) { return }
+    Apply-Registry 'gpu' @(@{ path = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'; name = 'HwSchMode'; kind = 'DWord'; value = 2 })
+    Write-Log 'GPU-ütemezés bekapcsolva. Újraindítás kell.'
+  } { Revert-Id 'gpu'; Write-Log 'GPU-ütemezés visszaállítva. Újraindítás kell.' }
+  $gpuLive = Get-GpuLive
+  $clockText = if ($gpuLive) { "$($gpuLive.core) MHz mag  ·  $($gpuLive.mem) MHz memória  ·  $($gpuLive.temp) °C  ·  $($gpuLive.draw)/$($gpuLive.max) W" } else { 'Az nvidia-smi nem elérhető, csak a Windows adatait látom.' }
+  Build-Card $script:Content 'GPU a gyári fogyasztási plafonon' 'Az RTX megengedett legnagyobb fogyasztásáig engedi a kártyát. Órajelet a BIOS-ban vagy a gyári határon túl nem emelek, mert az lefagyaszthatja a gépet.' $clockText 'Plafon' 'Vissza' { Set-GpuPowerMax } { Restore-GpuPower }
+}
 
-  $fx = Read-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' 'VisualFXSetting'
-  $fxText = if ($fx.existed -and [int]$fx.value -eq 2) { 'Animációk: teljesítmény' } else { 'Animációk: Windows alap' }
-  Build-Card $script:Content 'Kevesebb animáció' 'Ablakanimáció, feladat-előnézet és áthúzás egyszerűbb lesz. A tálca egy pillanatra újraindul.' (Owned-Label 'visual' $fxText) 'Teljesítmény' 'Vissza' {
-    if (-not (Confirm-Ask 'Átállítom a vizuális effekteket teljesítményre. A tálca egy pillanatra eltűnik. Mehet?')) { return }
-    Apply-Registry 'visual' @(
-      @{ path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'; name = 'VisualFXSetting'; kind = 'DWord'; value = 2 },
-      @{ path = 'HKCU:\Control Panel\Desktop\WindowMetrics'; name = 'MinAnimate'; kind = 'String'; value = '0' },
-      @{ path = 'HKCU:\Control Panel\Desktop'; name = 'DragFullWindows'; kind = 'String'; value = '0' },
-      @{ path = 'HKCU:\Control Panel\Desktop'; name = 'MenuShowDelay'; kind = 'String'; value = '0' },
-      @{ path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; name = 'TaskbarAnimations'; kind = 'DWord'; value = 0 },
-      @{ path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; name = 'ListviewAlphaSelect'; kind = 'DWord'; value = 0 },
-      @{ path = 'HKCU:\Software\Microsoft\Windows\DWM'; name = 'EnableAeroPeek'; kind = 'DWord'; value = 0 }
-    )
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 700
-    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
-    Write-Log 'Vizuális effektek: teljesítmény.'
-  } {
-    Revert-Id 'visual'
-    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 700
-    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
-    Write-Log 'Vizuális effektek visszaállítva.'
-  }
+function Set-GpuPowerMax {
+  $smi = Find-NvidiaSmi
+  if (-not $smi) { throw 'Nem találom az nvidia-smi programot. NVIDIA meghajtó kell hozzá.' }
+  $live = Get-GpuLive
+  if (-not $live) { throw 'A videókártya állapotát nem tudtam kiolvasni.' }
+  $max = 0.0
+  [void][double]::TryParse(($live.max -replace ',', '.'), [ref]$max)
+  if ($max -le 0) { throw 'A kártya nem adta meg a maximális fogyasztást.' }
+  if (-not (Confirm-Ask "A GPU fogyasztási határát $($max) W-ra állítsam? Ez a gyári plafon, nem extra túlhajtás.")) { return }
+  $prev = 0.0
+  [void][double]::TryParse(($live.limit -replace ',', '.'), [ref]$prev)
+  & $smi -pl ([math]::Floor($max)) | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'A fogyasztási plafont nem sikerült átállítani.' }
+  Set-OwnedTweak 'gpupower' @() @{ previous = $prev }
+  Write-Log "GPU fogyasztási plafon: $max W"
+}
+function Restore-GpuPower {
+  $t = Get-Tweak 'gpupower'
+  $smi = Find-NvidiaSmi
+  if (-not $t -or -not $smi) { throw 'Nincs mentett GPU-plafon.' }
+  & $smi -pl ([math]::Floor([double]$t['previous'])) | Out-Null
+  Clear-Tweak 'gpupower'
+  Write-Log 'GPU fogyasztási plafon visszaállítva.'
+}
 
+function Build-Net {
+  $script:PageTitle.Text = 'Hálózat'
+  Build-Card $script:Content 'Ping mérése' 'Tíz csomagot küld a 1.1.1.1 címre, és megmutatja az átlagot. Ez mérés, nem csoda.' 'Cloudflare' 'Mérés' '' {
+    Write-Log 'Ping indul...'
+    $r = Test-Connection -ComputerName 1.1.1.1 -Count 10 -ErrorAction SilentlyContinue
+    if (-not $r) { throw 'A ping nem jött vissza. A tűzfal vagy a hálózat blokkolhatja.' }
+    $avg = [int]($r | Measure-Object -Property ResponseTime -Average).Average
+    $min = [int]($r | Measure-Object -Property ResponseTime -Minimum).Minimum
+    $max = [int]($r | Measure-Object -Property ResponseTime -Maximum).Maximum
+    Write-Log "Ping: átlag $avg ms, legkisebb $min, legnagyobb $max."
+    Show-Info "Átlag: $avg ms`nLegkisebb: $min ms`nLegnagyobb: $max ms"
+  } { }
+  Build-Card $script:Content 'Nagle kikapcsolása' 'A kis csomagokat az adapter nem gyűjti össze. Játéknál segíthet, nagy másolásnál nem mindig.' (Owned-Label 'nagle' 'Csak a saját adaptereid') 'Kikapcsol' 'Vissza' {
+    $existing = Get-Tweak 'nagle'
+    if ($existing -and $existing['applied']) { throw 'Már alkalmazva van.' }
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
+    $snap = New-Object System.Collections.Generic.List[object]
+    $changes = New-Object System.Collections.Generic.List[object]
+    Get-ChildItem $base | ForEach-Object {
+      $p = Get-ItemProperty $_.PSPath
+      $liveIp = $false
+      if ($p.DhcpIPAddress -and [string]$p.DhcpIPAddress -ne '0.0.0.0') { $liveIp = $true }
+      if ($p.IPAddress) { foreach ($ip in @($p.IPAddress)) { if ($ip -and $ip -ne '0.0.0.0') { $liveIp = $true } } }
+      if (-not $liveIp) { return }
+      $path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $_.PSChildName
+      foreach ($n in @('TcpAckFrequency', 'TCPNoDelay')) { $snap.Add((Capture-Reg $path $n)); $changes.Add(@{ path = $path; name = $n }) }
+    }
+    if ($changes.Count -eq 0) { throw 'Nem találtam aktív hálókártyát.' }
+    foreach ($c in $changes) { Write-Reg $c.path $c.name 1 'DWord' }
+    Set-OwnedTweak 'nagle' $snap.ToArray() $null
+    Write-Log 'Nagle kikapcsolva.'
+  } { Revert-Id 'nagle'; Write-Log 'Nagle visszaállítva.' }
+  Build-Card $script:Content 'Hálózati fojtás' 'A multimédia fojtása ne tartsa vissza a játék forgalmát. A tűzfalat nem kapcsolja ki.' (Owned-Label 'throttle' 'Multimedia profil') 'Kikapcsol' 'Vissza' {
+    $existing = Get-Tweak 'throttle'
+    if ($existing -and $existing['applied']) { throw 'Már alkalmazva van.' }
+    $path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+    $snap = @((Capture-Reg $path 'NetworkThrottlingIndex'), (Capture-Reg $path 'SystemResponsiveness'))
+    Write-Reg $path 'NetworkThrottlingIndex' 4294967295 'DWord'
+    Write-Reg $path 'SystemResponsiveness' 10 'DWord'
+    Set-OwnedTweak 'throttle' $snap $null
+    Write-Log 'Hálózati fojtás feloldva.'
+  } { Revert-Id 'throttle'; Write-Log 'Hálózati fojtás visszaállítva.' }
+  Build-Card $script:Content 'DNS-gyorsítótár ürítése' 'Nem állít semmit véglegesen.' 'Azonnali' 'Ürítés' '' {
+    ipconfig.exe /flushdns | Out-Null
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    Write-Log 'DNS-gyorsítótár ürítve.'
+    Show-Info 'A DNS-gyorsítótár üres.'
+  } { }
+}
+
+function Build-Bios {
+  $script:PageTitle.Text = 'BIOS'
+  $hw = Get-Hardware
+  $date = $hw.biosDate
+  try { if ($date) { $date = [Management.ManagementDateTimeConverter]::ToDateTime($date).ToString('yyyy-MM-dd') } } catch {}
+  $info = New-Object System.Windows.Forms.Label
+  $info.Height = 150
+  $info.Font = $font
+  $info.ForeColor = $fg
+  $info.Text = @(
+    "Alaplap: $($hw.board)",
+    "BIOS gyártó: $($hw.biosVendor)",
+    "BIOS verzió: $($hw.biosVer)",
+    "BIOS dátum: $date",
+    "Memória órajel most: $($hw.ramSpeed) MHz",
+    "A VOLT ezt kiolvassa. A BIOS chipet nem írja felül, mert egy rossz írás bootolhatatlanná teszi a gépet."
+  ) -join [Environment]::NewLine
+  $script:Content.Controls.Add($info)
+  Build-Card $script:Content 'Windows felőli BIOS-helyettesítők' 'Kikapcsolja a PCI Express alvóállapotot és az USB szelektív felfüggesztést. A CPU C-state és a RAM XMP továbbra is a BIOS-ban van: Advanced, AMD CBS, majd XMP vagy DOCP.' (Owned-Label 'aspm' 'Energiatakarékos alvás') 'Kikapcsol' 'Vissza' {
+    if (-not (Confirm-Ask 'Kapcsoljam ki a PCIe és USB alvóállapotot a jelenlegi sémán?')) { return }
+    $scheme = (Get-ActiveScheme).guid
+    Set-SchemeValue $scheme 'sub_pciex' 'ASPM' 0
+    Set-SchemeValue $scheme '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 0
+    powercfg.exe /setactive $scheme | Out-Null
+    Set-OwnedTweak 'aspm' @() @{ scheme = $scheme }
+    Write-Log 'PCIe ASPM és USB felfüggesztés kikapcsolva ezen a sémán.'
+  } { Clear-Tweak 'aspm'; Write-Log 'A jelölést töröltem. A séma értékeit a korábbi energiaséma visszaállításával kapod vissza.' }
+  $note = New-Object System.Windows.Forms.Label
+  $note.Height = 120
+  $note.Font = $fontSmall
+  $note.ForeColor = $muted
+  $note.Text = "A te lapod BIOS-ában, ha B550: Resizable BAR engedélyezése, Above 4G Decoding, XMP/DOCP a memória gyári profiljára, Precision Boost Overdrive csak ha hűtésed bírja. Ezeket a VOLT szándékosan nem írja be helyetted."
+  $script:Content.Controls.Add($note)
+}
+
+function Build-Clean {
+  $script:PageTitle.Text = 'Takarítás'
+  Build-Card $script:Content 'Háttérprogramok becsukása' 'Discord, Spotify, Epic és a Xbox Game Bar bezárása, ha futnak. Nem törli őket.' 'Csak a futó példány' 'Becsuk' '' {
+    if (-not (Confirm-Ask 'Bezárjam a Discördöt, a Spotifyt, az Epicet és a Game Bart?')) { return }
+    $names = @('Discord', 'Spotify', 'EpicGamesLauncher', 'GameBar', 'GameBarFTServer')
+    $n = 0
+    foreach ($name in $names) {
+      $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+      foreach ($p in $procs) { try { $p.CloseMainWindow() | Out-Null; $n++ } catch {} }
+    }
+    Write-Log "$n ablaknak küldtem bezárást."
+  } { }
   $svc = Get-Service -Name 'SysMain' -ErrorAction SilentlyContinue
-  $svcText = if ($svc) { "SysMain: $($svc.Status) / $($svc.StartType)" } else { 'SysMain nem található' }
-  Build-Card $script:Content 'SysMain szüneteltetése' 'A Windows előre betölti a gyakran használt programokat. SSD-n sokszor felesleges. HDD-n inkább hagyd bekapcsolva.' (Owned-Label 'sysmain' $svcText) 'Szünet' 'Vissza' {
-    if (-not $svc) { throw 'A SysMain szolgáltatás nincs a gépeden.' }
-    if (-not (Confirm-Ask 'Szüneteltessem a SysMain szolgáltatást? HDD-s gépen ez lassíthat.')) { return }
+  $svcText = if ($svc) { "SysMain: $($svc.Status)" } else { 'SysMain nem található' }
+  Build-Card $script:Content 'SysMain szüneteltetése' 'SSD-n gyakran felesleges. HDD-n hagyd békén.' (Owned-Label 'sysmain' $svcText) 'Szünet' 'Vissza' {
+    if (-not $svc) { throw 'A SysMain nincs a gépeden.' }
     $existing = Get-Tweak 'sysmain'
-    if ($existing -and $existing['applied']) { throw 'Már szünetel. Először állítsd vissza.' }
+    if ($existing -and $existing['applied']) { throw 'Már szünetel.' }
     $w = Get-CimInstance Win32_Service -Filter "Name='SysMain'"
     Set-Service -Name 'SysMain' -StartupType Manual
     Stop-Service -Name 'SysMain' -Force -ErrorAction SilentlyContinue
@@ -642,223 +892,172 @@ function Build-Feel {
     Clear-Tweak 'sysmain'
     Write-Log 'SysMain visszaállítva.'
   }
-}
-
-function Build-Net {
-  $script:PageTitle.Text = 'Hálózat'
-  Build-Card $script:Content 'Nagle kikapcsolása' 'Az adapterek nem gyűjtik össze a kis csomagokat. Egyes játékoknál kisebb késleltetést adhat, nagy másolásnál nem mindig jobb.' (Owned-Label 'nagle' 'Csak a saját adaptereid') 'Kikapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Kikapcsoljam a Nagle-algoritmust a hálókártyákon?')) { return }
-    $existing = Get-Tweak 'nagle'
-    if ($existing -and $existing['applied']) { throw 'Már alkalmazva van. Először állítsd vissza.' }
-    $base = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
-    $snap = New-Object System.Collections.Generic.List[object]
-    $changes = New-Object System.Collections.Generic.List[object]
-    Get-ChildItem $base | ForEach-Object {
-      $p = Get-ItemProperty $_.PSPath
-      $liveIp = $false
-      if ($p.DhcpIPAddress -and [string]$p.DhcpIPAddress -ne '0.0.0.0') { $liveIp = $true }
-      if ($p.IPAddress) {
-        foreach ($ip in @($p.IPAddress)) { if ($ip -and $ip -ne '0.0.0.0') { $liveIp = $true } }
-      }
-      if (-not $liveIp) { return }
-      $path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $_.PSChildName
-      foreach ($n in @('TcpAckFrequency', 'TCPNoDelay')) {
-        $snap.Add((Capture-Reg $path $n))
-        $changes.Add(@{ path = $path; name = $n })
+  Build-Card $script:Content 'Ideiglenes fájlok' 'A saját Temp mappádat és a Windows Temp mappát üríti.' 'A használt fájlokat kihagyja' 'Takarítás' '' {
+    if (-not (Confirm-Ask 'Töröljem az ideiglenes fájlokat?')) { return }
+    $n = 0; $s = 0
+    foreach ($path in @($env:TEMP, (Join-Path $env:SystemRoot 'Temp'))) {
+      if (-not (Test-Path -LiteralPath $path)) { continue }
+      Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop; $n++ } catch { $s++ }
       }
     }
-    if ($changes.Count -eq 0) { throw 'Nem találtam aktív hálókártyát.' }
-    foreach ($c in $changes) { Write-Reg $c.path $c.name 1 'DWord' }
-    Set-OwnedTweak 'nagle' $snap.ToArray() $null
-    Write-Log 'Nagle kikapcsolva az aktív adaptereken.'
-  } { Revert-Id 'nagle'; Write-Log 'Nagle visszaállítva.' }
-
-  Build-Card $script:Content 'Hálózati fojtás' 'A Windows multimédia fojtása ne tartsa vissza a játék forgalmát. A tűzfalat nem kapcsolja ki.' (Owned-Label 'throttle' 'Multimedia profil') 'Kikapcsol' 'Vissza' {
-    if (-not (Confirm-Ask 'Feloldjam a multimédia hálózati fojtást?')) { return }
-    $existing = Get-Tweak 'throttle'
-    if ($existing -and $existing['applied']) { throw 'Már alkalmazva van. Először állítsd vissza.' }
-    $path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
-    $snap = @(
-      (Capture-Reg $path 'NetworkThrottlingIndex'),
-      (Capture-Reg $path 'SystemResponsiveness')
-    )
-    Write-Reg $path 'NetworkThrottlingIndex' 4294967295 'DWord'
-    Write-Reg $path 'SystemResponsiveness' 10 'DWord'
-    Set-OwnedTweak 'throttle' $snap $null
-    Write-Log 'Hálózati fojtás feloldva.'
-  } { Revert-Id 'throttle'; Write-Log 'Hálózati fojtás visszaállítva.' }
-
-  Build-Card $script:Content 'DNS-gyorsítótár ürítése' 'Elfelejti a régi címfeloldásokat. Oldalak és szerverek címe frissül. Nem állít semmit véglegesen.' 'Azonnali, nincs mit visszaállítani' 'Ürítés' '' {
-    ipconfig.exe /flushdns | Out-Null
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
-    Write-Log 'DNS-gyorsítótár ürítve.'
-    Show-Info 'A DNS-gyorsítótár üres.'
+    Write-Log "Ideiglenes fájlok: $n törölve, $s kihagyva."
+    Show-Info "Törölve: $n. Meghagyva, mert használatban volt: $s."
   } { }
-}
-
-function Clear-Folder([string]$path) {
-  $removed = 0
-  $skipped = 0
-  if (-not (Test-Path -LiteralPath $path)) { return @{ removed = 0; skipped = 0 } }
-  Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | ForEach-Object {
-    try {
-      Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
-      $removed++
-    } catch { $skipped++ }
-  }
-  return @{ removed = $removed; skipped = $skipped }
-}
-
-function Build-Clean {
-  $script:PageTitle.Text = 'Takarítás'
-  Build-Card $script:Content 'Ideiglenes fájlok' 'A saját Temp mappádat és a Windows Temp mappát üríti. A használatban lévő fájlokat kihagyja.' 'Nem módosít beállítást' 'Takarítás' ' ' {
-    if (-not (Confirm-Ask 'Töröljem az ideiglenes fájlokat?')) { return }
-    $a = Clear-Folder $env:TEMP
-    $b = Clear-Folder (Join-Path $env:SystemRoot 'Temp')
-    $n = $a.removed + $b.removed
-    $s = $a.skipped + $b.skipped
-    Write-Log "Ideiglenes fájlok: $n elem törölve, $s kihagyva."
-    Show-Info "Kész. Törölve: $n. Használatban, ezért meghagyva: $s."
-  } { }
-
-  Build-Card $script:Content 'Lomtár' 'Kiüríti a lomtárat. Ami a lomtárba került, utána innen nem hozható vissza.' 'Végleges a lomtáron belül' 'Ürítés' ' ' {
+  Build-Card $script:Content 'Lomtár' 'Ami a lomtárban van, utána innen nem hozható vissza.' 'Végleges' 'Ürítés' '' {
     if (-not (Confirm-Ask 'Kiürítsem a lomtárat? Ez végleges.')) { return }
     Clear-RecycleBin -Force -ErrorAction SilentlyContinue
     Write-Log 'Lomtár ürítve.'
-    Show-Info 'A lomtár üres.'
   } { }
 }
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
-
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'VOLT'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(1080, 720)
-$form.MinimumSize = New-Object System.Drawing.Size(880, 560)
+$form.Size = New-Object System.Drawing.Size(1180, 780)
+$form.MinimumSize = New-Object System.Drawing.Size(980, 640)
 $form.BackColor = $bg
 $form.ForeColor = $fg
 $form.Font = $font
 
 $side = New-Object System.Windows.Forms.Panel
 $side.Dock = 'Left'
-$side.Width = 220
-$side.BackColor = $panel
+$side.Width = 210
+$side.BackColor = $sideBg
 $form.Controls.Add($side)
-
 $brand = New-Object System.Windows.Forms.Label
 $brand.Text = 'VOLT'
 $brand.Font = $fontTitle
-$brand.ForeColor = $accent
-$brand.Location = New-Object System.Drawing.Point(22, 22)
+$brand.ForeColor = $pink
+$brand.Location = New-Object System.Drawing.Point(22, 18)
 $brand.AutoSize = $true
 $side.Controls.Add($brand)
-
 $sub = New-Object System.Windows.Forms.Label
 $sub.Text = 'saját Windows-hangoló'
 $sub.Font = $fontSmall
 $sub.ForeColor = $muted
-$sub.Location = New-Object System.Drawing.Point(24, 58)
+$sub.Location = New-Object System.Drawing.Point(24, 52)
 $sub.AutoSize = $true
 $side.Controls.Add($sub)
 
 $navItems = @(
   @{ id = 'home'; label = 'A géped' },
   @{ id = 'power'; label = 'Energia' },
-  @{ id = 'game'; label = 'Játék' },
-  @{ id = 'feel'; label = 'Érzet' },
+  @{ id = 'games'; label = 'Játékok' },
+  @{ id = 'hardware'; label = 'Hardver' },
   @{ id = 'net'; label = 'Hálózat' },
+  @{ id = 'bios'; label = 'BIOS' },
   @{ id = 'clean'; label = 'Takarítás' }
 )
-  $y = 110
-  foreach ($item in $navItems) {
-    $nb = New-Object System.Windows.Forms.Button
-    $nb.Text = $item.label
-    $nb.Tag = [string]$item.id
-    $nb.FlatStyle = 'Flat'
-    $nb.FlatAppearance.BorderSize = 0
-    $nb.TextAlign = 'MiddleLeft'
-    $nb.Font = $fontBold
-    $nb.ForeColor = $fg
-    $nb.BackColor = $panel
-    $nb.Location = New-Object System.Drawing.Point(12, $y)
-    $nb.Size = New-Object System.Drawing.Size(196, 42)
-    $nb.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
-    $nb.Cursor = 'Hand'
-    $nb.Add_Click({ Show-Page ([string]$this.Tag) })
-    $side.Controls.Add($nb)
-    $script:NavButtons[[string]$item.id] = $nb
-    $y += 48
-  }
+$y = 100
+foreach ($item in $navItems) {
+  $nb = New-Object System.Windows.Forms.Button
+  $nb.Text = $item.label
+  $nb.Tag = [string]$item.id
+  $nb.FlatStyle = 'Flat'
+  $nb.FlatAppearance.BorderSize = 0
+  $nb.TextAlign = 'MiddleLeft'
+  $nb.Font = $fontBold
+  $nb.ForeColor = $fg
+  $nb.BackColor = $sideBg
+  $nb.Location = New-Object System.Drawing.Point(12, $y)
+  $nb.Size = New-Object System.Drawing.Size(186, 40)
+  $nb.Padding = New-Object System.Windows.Forms.Padding(12, 0, 0, 0)
+  $nb.Cursor = 'Hand'
+  $nb.Add_Click({ Show-Page ([string]$this.Tag) })
+  $side.Controls.Add($nb)
+  $script:NavButtons[[string]$item.id] = $nb
+  $y += 46
+}
 
 $main = New-Object System.Windows.Forms.Panel
 $main.Dock = 'Fill'
 $main.BackColor = $bg
-$main.Padding = New-Object System.Windows.Forms.Padding(22, 18, 22, 8)
+$main.Padding = New-Object System.Windows.Forms.Padding(18, 14, 18, 8)
 $form.Controls.Add($main)
 $main.BringToFront()
-
 $script:PageTitle = New-Object System.Windows.Forms.Label
 $script:PageTitle.Text = 'A géped'
 $script:PageTitle.Font = $fontTitle
 $script:PageTitle.ForeColor = $fg
 $script:PageTitle.Dock = 'Top'
-$script:PageTitle.Height = 48
+$script:PageTitle.Height = 44
 $main.Controls.Add($script:PageTitle)
-
 $logWrap = New-Object System.Windows.Forms.Panel
 $logWrap.Dock = 'Bottom'
-$logWrap.Height = 128
+$logWrap.Height = 110
 $logWrap.BackColor = $bg
 $main.Controls.Add($logWrap)
-
 $logLabel = New-Object System.Windows.Forms.Label
 $logLabel.Text = 'Napló'
 $logLabel.Font = $fontSmall
 $logLabel.ForeColor = $muted
 $logLabel.Dock = 'Top'
-$logLabel.Height = 22
+$logLabel.Height = 20
 $logWrap.Controls.Add($logLabel)
-
 $script:LogBox = New-Object System.Windows.Forms.TextBox
 $script:LogBox.Multiline = $true
 $script:LogBox.ReadOnly = $true
 $script:LogBox.ScrollBars = 'Vertical'
 $script:LogBox.Dock = 'Fill'
-$script:LogBox.BackColor = $panel
+$script:LogBox.BackColor = $sideBg
 $script:LogBox.ForeColor = $fg
 $script:LogBox.BorderStyle = 'FixedSingle'
 $script:LogBox.Font = $fontSmall
 $logWrap.Controls.Add($script:LogBox)
 $script:LogBox.BringToFront()
-
 $script:Content = New-Object System.Windows.Forms.FlowLayoutPanel
 $script:Content.Dock = 'Fill'
 $script:Content.FlowDirection = 'TopDown'
 $script:Content.WrapContents = $false
 $script:Content.AutoScroll = $true
 $script:Content.BackColor = $bg
-$script:Content.Padding = New-Object System.Windows.Forms.Padding(0, 8, 0, 0)
 $main.Controls.Add($script:Content)
 $script:Content.BringToFront()
-
 $script:Content.Add_SizeChanged({
   $w = $script:Content.ClientSize.Width - 28
-  if ($w -lt 200) { return }
+  if ($w -lt 240) { return }
   foreach ($c in @($script:Content.Controls)) { $c.Width = $w }
+  if ($script:Chart) { $script:Chart.Invalidate() }
 })
-
-$form.Add_Shown({ Show-Page 'home' })
 
 $script:OnCardClick = {
   $fn = $this.Tag
   if ($fn -is [scriptblock]) { Invoke-Safe $fn }
-  if ($script:Content) {
+  if ($script:Content -and $script:CurrentPage -ne 'games') {
     $script:Content.BeginInvoke([action]{ Show-Page $script:CurrentPage })
   }
 }
+$script:Tick = 0
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 1000
+$timer.Add_Tick({
+  $script:Tick++
+  if ($script:TimerOn) {
+    $cur = [uint32]0
+    try { [VoltNative]::NtSetTimerResolution(5000, $true, [ref]$cur) | Out-Null } catch {}
+  }
+  if (($script:Tick % 2) -eq 0) {
+    $cpu = Get-CpuPercent
+    $script:CpuHist = @($script:CpuHist | Select-Object -Skip 1) + $cpu
+    if ($script:Chart) { $script:Chart.Invalidate() }
+    $state = Get-State
+    foreach ($name in @($state.watch)) {
+      if ($name) { Set-GamePriority $name | Out-Null }
+    }
+  }
+})
+$timer.Start()
+$form.Add_FormClosing({
+  $timer.Stop()
+  if ($script:TimerOn) {
+    $cur = [uint32]0
+    try { [VoltNative]::NtSetTimerResolution(5000, $false, [ref]$cur) | Out-Null } catch {}
+  }
+})
 
-Write-Log 'VOLT elindult. Védelmet, tűzfalat, frissítést és BIOS-t nem módosít.'
+Write-Log 'VOLT 2 elindult. Védelmet, tűzfalat, Windows Update-et és BIOS-chipet nem ír.'
 Show-Page 'home'
 [System.Windows.Forms.Application]::Run($form)
