@@ -405,30 +405,73 @@ $script:Orb = $null
 
 function Build-Card($parent, [string]$title, [string]$body, [string]$status, [string]$applyText, [string]$revertText, [scriptblock]$onApply, [scriptblock]$onRevert) {
   $box = New-Object System.Windows.Forms.Panel
-  $box.Height = 118
+  $box.Height = 128
   $box.BackColor = $card
-  $box.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
-  $btns = New-Object System.Windows.Forms.Panel
-  $btns.Width = 188
-  $btns.Dock = 'Right'
-  $btns.BackColor = $card
-  $box.Controls.Add($btns)
+  $box.Margin = New-Object System.Windows.Forms.Padding(0, 0, 10, 10)
+  $box.Tag = 'half'
+  $t = New-Object System.Windows.Forms.Label
+  $t.Name = 'title'
+  $t.Text = $title
+  $t.Font = $fontBold
+  $t.ForeColor = $fg
+  $t.Location = New-Object System.Drawing.Point(14, 10)
+  $t.Size = New-Object System.Drawing.Size(240, 22)
+  $d = New-Object System.Windows.Forms.Label
+  $d.Name = 'body'
+  $d.Text = $body
+  $d.Font = $fontSmall
+  $d.ForeColor = $muted
+  $d.Location = New-Object System.Drawing.Point(14, 34)
+  $d.Size = New-Object System.Drawing.Size(240, 52)
+  $s = New-Object System.Windows.Forms.Label
+  $s.Name = 'status'
+  $s.Text = $status
+  $s.Font = $fontSmall
+  $s.ForeColor = $green
+  $s.Location = New-Object System.Drawing.Point(14, 92)
+  $s.Size = New-Object System.Drawing.Size(240, 24)
   $apply = New-Btn $applyText $true
+  $apply.Name = 'apply'
+  $apply.Size = New-Object System.Drawing.Size(148, 34)
   $revert = New-Btn $revertText $false
-  $apply.Location = New-Object System.Drawing.Point(8, 16)
-  $revert.Location = New-Object System.Drawing.Point(8, 60)
+  $revert.Name = 'revert'
+  $revert.Size = New-Object System.Drawing.Size(148, 34)
   if ([string]::IsNullOrWhiteSpace($applyText)) { $apply.Visible = $false } else { $apply.Tag = $onApply; $apply.Add_Click($script:OnCardClick) }
   if ([string]::IsNullOrWhiteSpace($revertText)) { $revert.Visible = $false } else { $revert.Tag = $onRevert; $revert.Add_Click($script:OnCardClick) }
-  $btns.Controls.Add($apply); $btns.Controls.Add($revert)
-  $t = New-Object System.Windows.Forms.Label
-  $t.Text = $title; $t.Font = $fontBold; $t.ForeColor = $fg; $t.Dock = 'Top'; $t.Height = 28; $t.Padding = New-Object System.Windows.Forms.Padding(14, 8, 8, 0)
-  $d = New-Object System.Windows.Forms.Label
-  $d.Text = $body; $d.Font = $fontSmall; $d.ForeColor = $muted; $d.Dock = 'Top'; $d.Height = 42; $d.Padding = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
-  $s = New-Object System.Windows.Forms.Label
-  $s.Text = $status; $s.Font = $fontSmall; $s.ForeColor = $green; $s.Dock = 'Top'; $s.Height = 28; $s.Padding = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
-  $box.Controls.Add($s); $box.Controls.Add($d); $box.Controls.Add($t)
+  $box.Controls.AddRange(@($t, $d, $s, $apply, $revert))
+  $box.Add_SizeChanged({
+    $w = $this.ClientSize.Width
+    $btnW = 148
+    $x = [Math]::Max(170, $w - $btnW - 12)
+    $applyBtn = $this.Controls['apply']
+    $revertBtn = $this.Controls['revert']
+    if ($applyBtn.Visible -and $revertBtn.Visible) {
+      $applyBtn.Location = New-Object System.Drawing.Point($x, 14)
+      $revertBtn.Location = New-Object System.Drawing.Point($x, 56)
+    } elseif ($applyBtn.Visible) {
+      $applyBtn.Location = New-Object System.Drawing.Point($x, 40)
+    } else {
+      $revertBtn.Location = New-Object System.Drawing.Point($x, 40)
+    }
+    $textW = [Math]::Max(120, $x - 22)
+    $this.Controls['title'].Width = $textW
+    $this.Controls['body'].Width = $textW
+    $this.Controls['status'].Width = $textW
+  })
   $parent.Controls.Add($box)
   return $box
+}
+function Place-Content {
+  if (-not $script:Content) { return }
+  $w = $script:Content.ClientSize.Width - 28
+  if ($w -lt 240) { return }
+  $half = [int](($w - 12) / 2)
+  if ($half -lt 340) { $half = $w }
+  foreach ($c in @($script:Content.Controls)) {
+    if ([string]$c.Tag -eq 'half' -and $half -lt $w) { $c.Width = $half } else { $c.Width = $w }
+  }
+  if ($script:Chart) { $script:Chart.Invalidate() }
+  if ($script:GameList) { $script:GameList.Height = [Math]::Max(320, $script:Content.ClientSize.Height - 70) }
 }
 function Owned-Label([string]$id, [string]$live) {
   $t = Get-Tweak $id
@@ -453,11 +496,11 @@ function Show-Page([string]$id) {
     'hardware' { Build-Hardware }
     'net' { Build-Net }
     'bios' { Build-Bios }
+    'boost' { Build-Boost }
     'clean' { Build-Clean }
   }
   $script:Content.ResumeLayout()
-  $w = [Math]::Max(320, $script:Content.ClientSize.Width - 28)
-  foreach ($c in @($script:Content.Controls)) { $c.Width = $w }
+  Place-Content
 }
 
 function Build-Home {
@@ -467,6 +510,7 @@ function Build-Home {
   $info = New-Object System.Windows.Forms.Label
   $info.Font = $font
   $info.ForeColor = $fg
+  $info.Tag = 'wide'
   $info.Height = 132
   $info.Text = @(
     $hw.model,
@@ -480,6 +524,7 @@ function Build-Home {
 
   $script:Chart = New-Object System.Windows.Forms.Panel
   $script:Chart.Height = 230
+  $script:Chart.Tag = 'wide'
   $script:Chart.BackColor = $card
   $script:Chart.Margin = New-Object System.Windows.Forms.Padding(0, 8, 0, 10)
   $script:Chart.Add_Paint({
@@ -508,6 +553,7 @@ function Build-Home {
   $script:Content.Controls.Add($script:Chart)
 
   $row = New-Object System.Windows.Forms.Panel
+  $row.Tag = 'wide'
   $row.Height = 180
   $row.BackColor = $bg
   $row.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 10)
@@ -629,6 +675,7 @@ function Enable-CpuMax {
 function Build-Games {
   $script:PageTitle.Text = 'Játékok'
   $bar = New-Object System.Windows.Forms.Panel
+  $bar.Tag = 'wide'
   $bar.Height = 52
   $scan = New-Btn 'Keresés' $true
   $scan.Location = New-Object System.Drawing.Point(0, 6)
@@ -648,7 +695,7 @@ function Build-Games {
   $script:GameList.View = 'Details'
   $script:GameList.FullRowSelect = $true
   $script:GameList.MultiSelect = $true
-  $script:GameList.Height = 420
+  $script:GameList.Tag = 'wide'
   $script:GameList.BackColor = $card
   $script:GameList.ForeColor = $fg
   $script:GameList.BorderStyle = 'None'
@@ -825,12 +872,89 @@ function Build-Net {
   } { }
 }
 
+function Get-NvidiaDriverKey {
+  $root = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+  if (-not (Test-Path $root)) { return $null }
+  foreach ($k in @(Get-ChildItem $root -ErrorAction SilentlyContinue)) {
+    $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+    $desc = [string]$p.DriverDesc + ' ' + [string]$p.ProviderName
+    if ($desc -match 'NVIDIA|GeForce') {
+      if ($k.Name -match 'HKEY_LOCAL_MACHINE\\(.+)$') { return 'HKLM:\' + $Matches[1] }
+    }
+  }
+  return $null
+}
+function Enable-Mmcss {
+  $games = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'
+  $prio = 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl'
+  Apply-Registry 'mmcss' @(
+    @{ path = $prio; name = 'Win32PrioritySeparation'; kind = 'DWord'; value = 38 },
+    @{ path = $games; name = 'GPU Priority'; kind = 'DWord'; value = 8 },
+    @{ path = $games; name = 'Priority'; kind = 'DWord'; value = 6 },
+    @{ path = $games; name = 'Scheduling Category'; kind = 'String'; value = 'High' },
+    @{ path = $games; name = 'SFIO Priority'; kind = 'String'; value = 'High' }
+  )
+  Write-Log 'Előtér-prioritás és MMCSS játékprofil beállítva.'
+}
+function Enable-NvidiaPstate {
+  $key = Get-NvidiaDriverKey
+  if (-not $key) { throw 'Ezen a gépen nincs NVIDIA meghajtókulcs. AMD vagy Intel kártyán ezt a kapcsolót nem írom.' }
+  Apply-Registry 'nvpstate' @(@{ path = $key; name = 'DisableDynamicPstate'; kind = 'DWord'; value = 1 })
+  Write-Log 'NVIDIA dinamikus P-state kikapcsolva. Újraindítás után teljes.'
+}
+function Set-ChosenDns([string]$choice) {
+  $map = @{
+    cloudflare = @('1.1.1.1', '1.0.0.1')
+    google = @('8.8.8.8', '8.8.4.4')
+    quad9 = @('9.9.9.9', '149.112.112.112')
+  }
+  $servers = $map[$choice]
+  if (-not $servers) { throw 'Ismeretlen DNS.' }
+  $existing = Get-Tweak 'dns'
+  if ($existing -and $existing['applied']) { throw 'A DNS már át van állítva. Először állítsd vissza.' }
+  $lines = New-Object System.Collections.Generic.List[string]
+  $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface })
+  if ($adapters.Count -eq 0) { throw 'Nincs aktív hálókártya.' }
+  foreach ($a in $adapters) {
+    $cur = @()
+    try { $cur = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4).ServerAddresses) } catch {}
+    $lines.Add(('{0}|{1}|{2}' -f $a.Name, $a.ifIndex, ($cur -join ','))) | Out-Null
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $servers
+  }
+  Set-OwnedTweak 'dns' @() @{ previous = ($lines -join "`n"); choice = $choice }
+  Write-Log "DNS: $choice, $($adapters.Count) adapteren."
+}
+function Revert-Dns {
+  $t = Get-Tweak 'dns'
+  if ($null -eq $t -or -not $t['previous']) { throw 'Nincs mentett DNS.' }
+  foreach ($line in ([string]$t['previous'] -split "`n")) {
+    if ($line -notmatch '^[^|]+\|(\d+)\|(.*)$') { continue }
+    $idx = [int]$Matches[1]
+    $servers = @($Matches[2].Split(',') | Where-Object { $_ })
+    if ($servers.Count -eq 0) { Set-DnsClientServerAddress -InterfaceIndex $idx -ResetServerAddresses }
+    else { Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses $servers }
+  }
+  Clear-Tweak 'dns'
+  Write-Log 'DNS visszaállítva.'
+}
+function Get-BiosAdvice($hw) {
+  $bits = New-Object System.Collections.Generic.List[string]
+  if ($hw.cpu -match 'Ryzen|AMD') { $bits.Add('AMD processzor: a BIOS-ban Precision Boost Overdrive és a memória XMP vagy DOCP profilja.') }
+  elseif ($hw.cpu -match 'Intel') { $bits.Add('Intel processzor: a BIOS-ban a memória XMP profilja, és ha van, a Multi-Core Enhancement.') }
+  else { $bits.Add('A processzor órajelét a BIOS kezeli, a VOLT Windows felől a 100%-os energiasémát tudja.') }
+  if ($hw.gpu -match 'NVIDIA|GeForce') { $bits.Add('NVIDIA kártya: a VOLT a gyári fogyasztási plafont és a dinamikus P-state-et állítja. Plusz órajelet nem ír, mert kártyánként más a stabil határ.') }
+  elseif ($hw.gpu -match 'Radeon|AMD') { $bits.Add('AMD videókártya: az órát az Adrenalin kezeli. A VOLT a processzort, a prioritást és a hálózatot állítja.') }
+  elseif ($hw.gpu -match 'Intel') { $bits.Add('Intel videó: a VOLT a processzor-energiát és a hálózatot állítja.') }
+  $bits.Add('Resizable BAR és Above 4G Decoding a BIOS-ban van, ha az alaplap és a kártya támogatja. A chipet a VOLT sem ezen, sem másik gépen nem írja.')
+  return $bits -join ' '
+}
 function Build-Bios {
   $script:PageTitle.Text = 'BIOS'
   $hw = Get-Hardware
   $date = $hw.biosDate
   try { if ($date) { $date = [Management.ManagementDateTimeConverter]::ToDateTime($date).ToString('yyyy-MM-dd') } } catch {}
   $info = New-Object System.Windows.Forms.Label
+  $info.Tag = 'wide'
   $info.Height = 150
   $info.Font = $font
   $info.ForeColor = $fg
@@ -840,10 +964,10 @@ function Build-Bios {
     "BIOS verzió: $($hw.biosVer)",
     "BIOS dátum: $date",
     "Memória órajel most: $($hw.ramSpeed) MHz",
-    "A VOLT ezt kiolvassa. A BIOS chipet nem írja felül, mert egy rossz írás bootolhatatlanná teszi a gépet."
+    "Ezt mindig az aktuális gépről olvassa. Másik PC-n annak az alaplapját mutatja."
   ) -join [Environment]::NewLine
   $script:Content.Controls.Add($info)
-  Build-Card $script:Content 'Windows felőli BIOS-helyettesítők' 'Kikapcsolja a PCI Express alvóállapotot és az USB szelektív felfüggesztést. A CPU C-state és a RAM XMP továbbra is a BIOS-ban van: Advanced, AMD CBS, majd XMP vagy DOCP.' (Owned-Label 'aspm' 'Energiatakarékos alvás') 'Kikapcsol' 'Vissza' {
+  Build-Card $script:Content 'PCIe és USB alvás ki' 'A jelenlegi energiasémán kikapcsolja a PCI Express alvóállapotot és az USB szelektív felfüggesztést.' (Owned-Label 'aspm' 'Energiatakarékos alvás') 'Kikapcsol' 'Vissza' {
     if (-not (Confirm-Ask 'Kapcsoljam ki a PCIe és USB alvóállapotot a jelenlegi sémán?')) { return }
     $scheme = (Get-ActiveScheme).guid
     Set-SchemeValue $scheme 'sub_pciex' 'ASPM' 0
@@ -851,13 +975,51 @@ function Build-Bios {
     powercfg.exe /setactive $scheme | Out-Null
     Set-OwnedTweak 'aspm' @() @{ scheme = $scheme }
     Write-Log 'PCIe ASPM és USB felfüggesztés kikapcsolva ezen a sémán.'
-  } { Clear-Tweak 'aspm'; Write-Log 'A jelölést töröltem. A séma értékeit a korábbi energiaséma visszaállításával kapod vissza.' }
+  } { Clear-Tweak 'aspm'; Write-Log 'A jelölést töröltem. A korábbi energiaséma visszaállítása hozza vissza az értékeket.' }
   $note = New-Object System.Windows.Forms.Label
-  $note.Height = 120
+  $note.Tag = 'wide'
+  $note.Height = 90
   $note.Font = $fontSmall
   $note.ForeColor = $muted
-  $note.Text = "A te lapod BIOS-ában, ha B550: Resizable BAR engedélyezése, Above 4G Decoding, XMP/DOCP a memória gyári profiljára, Precision Boost Overdrive csak ha hűtésed bírja. Ezeket a VOLT szándékosan nem írja be helyetted."
+  $note.Text = (Get-BiosAdvice $hw)
   $script:Content.Controls.Add($note)
+}
+
+function Build-Boost {
+  $script:PageTitle.Text = 'Boost'
+  $hw = Get-Hardware
+  $intro = New-Object System.Windows.Forms.Label
+  $intro.Tag = 'wide'
+  $intro.Height = 48
+  $intro.Font = $font
+  $intro.ForeColor = $fg
+  $intro.Text = "Most ezt látom: $($hw.cpu)  ·  $($hw.gpu). A csomag ezen a gépen fut, nem egy bemásolt konfiguráció."
+  $script:Content.Controls.Add($intro)
+  $gpuLive = Get-GpuLive
+  $clock = if ($gpuLive) { "$($gpuLive.core) MHz  ·  $($gpuLive.temp) °C  ·  $($gpuLive.draw)/$($gpuLive.max) W" } else { 'nvidia-smi nincs, a kártya órajelét a gyártó programja mutatja' }
+  Build-Card $script:Content 'Játék prioritás' 'Az előtérben lévő program hosszabb időszeletet kap, a játék MMCSS profilja magas. Ez a szokásos játékos prioritás, nem egy találomra írt szám.' (Owned-Label 'mmcss' 'Win32PrioritySeparation 38') 'Bekapcsol' 'Vissza' {
+    if (-not (Confirm-Ask 'Átállítsam a játék prioritást és az MMCSS profilt?')) { return }
+    Enable-Mmcss
+  } { Revert-Id 'mmcss'; Write-Log 'Prioritás és MMCSS visszaállítva.' }
+  Build-Card $script:Content 'GPU fogyasztási plafon' $clock 'A kártya saját maximuma, nem egy fix watt' 'Plafon' 'Vissza' { Set-GpuPowerMax } { Restore-GpuPower }
+  Build-Card $script:Content 'NVIDIA P-state ki' 'Ha NVIDIA van a gépben, a meghajtó nem lépteti le a kártyát. AMD vagy Intel kártyán ez a gomb hibát ír, és nem nyúl semmihez.' (Owned-Label 'nvpstate' 'Csak NVIDIA meghajtó') 'Bekapcsol' 'Vissza' {
+    if (-not (Confirm-Ask 'Kikapcsoljam az NVIDIA dinamikus P-state-et? Újraindítás kellhet.')) { return }
+    Enable-NvidiaPstate
+  } { Revert-Id 'nvpstate'; Write-Log 'NVIDIA P-state visszaállítva.' }
+  $dnsNow = Get-Tweak 'dns'
+  $dnsText = if ($dnsNow -and $dnsNow['choice']) { "Most: $($dnsNow['choice'])" } else { 'Most: a rendszer vagy a router DNS-e' }
+  Build-Card $script:Content 'DNS Cloudflare' '1.1.1.1 és 1.0.0.1 minden aktív adapteren. A korábbit elmenti.' $dnsText 'Beállít' 'Vissza' {
+    if (-not (Confirm-Ask 'A Cloudflare DNS-t állítsam be az aktív adapterekre?')) { return }
+    Set-ChosenDns 'cloudflare'
+  } { Revert-Dns }
+  Build-Card $script:Content 'DNS Google' '8.8.8.8 és 8.8.4.4. Ugyanígy menti a régit.' $dnsText 'Beállít' 'Vissza' {
+    if (-not (Confirm-Ask 'A Google DNS-t állítsam be az aktív adapterekre?')) { return }
+    Set-ChosenDns 'google'
+  } { Revert-Dns }
+  Build-Card $script:Content 'DNS Quad9' '9.9.9.9 és 149.112.112.112.' $dnsText 'Beállít' 'Vissza' {
+    if (-not (Confirm-Ask 'A Quad9 DNS-t állítsam be az aktív adapterekre?')) { return }
+    Set-ChosenDns 'quad9'
+  } { Revert-Dns }
 }
 
 function Build-Clean {
@@ -947,6 +1109,7 @@ $navItems = @(
   @{ id = 'power'; label = 'Energia' },
   @{ id = 'games'; label = 'Játékok' },
   @{ id = 'hardware'; label = 'Hardver' },
+  @{ id = 'boost'; label = 'Boost' },
   @{ id = 'net'; label = 'Hálózat' },
   @{ id = 'bios'; label = 'BIOS' },
   @{ id = 'clean'; label = 'Takarítás' }
@@ -1010,18 +1173,13 @@ $logWrap.Controls.Add($script:LogBox)
 $script:LogBox.BringToFront()
 $script:Content = New-Object System.Windows.Forms.FlowLayoutPanel
 $script:Content.Dock = 'Fill'
-$script:Content.FlowDirection = 'TopDown'
-$script:Content.WrapContents = $false
+$script:Content.FlowDirection = 'LeftToRight'
+$script:Content.WrapContents = $true
 $script:Content.AutoScroll = $true
 $script:Content.BackColor = $bg
 $main.Controls.Add($script:Content)
 $script:Content.BringToFront()
-$script:Content.Add_SizeChanged({
-  $w = $script:Content.ClientSize.Width - 28
-  if ($w -lt 240) { return }
-  foreach ($c in @($script:Content.Controls)) { $c.Width = $w }
-  if ($script:Chart) { $script:Chart.Invalidate() }
-})
+$script:Content.Add_SizeChanged({ Place-Content })
 
 $script:OnCardClick = {
   $fn = $this.Tag
