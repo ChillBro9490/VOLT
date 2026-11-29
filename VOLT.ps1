@@ -405,31 +405,57 @@ $script:Orb = $null
 
 function Build-Card($parent, [string]$title, [string]$body, [string]$status, [string]$applyText, [string]$revertText, [scriptblock]$onApply, [scriptblock]$onRevert) {
   $box = New-Object System.Windows.Forms.Panel
-  $box.Height = 128
+  $box.Height = 156
   $box.BackColor = $card
   $box.Margin = New-Object System.Windows.Forms.Padding(0, 0, 10, 10)
   $box.Tag = 'half'
+  $flag = ''
+  $life = ''
+  $detail = $status
+  if ($status -match '^(BE|KI)\|([^|]*)\|([\s\S]*)$') {
+    $flag = $Matches[1]
+    $life = $Matches[2]
+    $detail = $Matches[3]
+  }
+  $badge = New-Object System.Windows.Forms.Label
+  $badge.Name = 'badge'
+  $badge.Text = $flag
+  $badge.Font = $fontBold
+  $badge.TextAlign = 'MiddleCenter'
+  $badge.Location = New-Object System.Drawing.Point(12, 10)
+  $badge.Size = New-Object System.Drawing.Size(42, 24)
+  if ($flag -eq 'BE') { $badge.BackColor = $green; $badge.ForeColor = $ink }
+  else { $badge.BackColor = $line; $badge.ForeColor = $muted }
+  if ([string]::IsNullOrWhiteSpace($flag)) { $badge.Visible = $false }
   $t = New-Object System.Windows.Forms.Label
   $t.Name = 'title'
   $t.Text = $title
   $t.Font = $fontBold
   $t.ForeColor = $fg
-  $t.Location = New-Object System.Drawing.Point(14, 10)
-  $t.Size = New-Object System.Drawing.Size(240, 22)
+  $t.Location = New-Object System.Drawing.Point($(if ($flag) { 62 } else { 14 }), 10)
+  $t.Size = New-Object System.Drawing.Size(220, 24)
   $d = New-Object System.Windows.Forms.Label
   $d.Name = 'body'
   $d.Text = $body
   $d.Font = $fontSmall
   $d.ForeColor = $muted
-  $d.Location = New-Object System.Drawing.Point(14, 34)
-  $d.Size = New-Object System.Drawing.Size(240, 52)
+  $d.Location = New-Object System.Drawing.Point(14, 40)
+  $d.Size = New-Object System.Drawing.Size(240, 48)
   $s = New-Object System.Windows.Forms.Label
   $s.Name = 'status'
-  $s.Text = $status
+  $s.Text = $detail
   $s.Font = $fontSmall
-  $s.ForeColor = $green
+  $s.ForeColor = $(if ($flag -eq 'BE') { $green } else { $fg })
   $s.Location = New-Object System.Drawing.Point(14, 92)
-  $s.Size = New-Object System.Drawing.Size(240, 24)
+  $s.Size = New-Object System.Drawing.Size(240, 22)
+  $lifeLabel = New-Object System.Windows.Forms.Label
+  $lifeLabel.Name = 'life'
+  $lifeLabel.Text = $life
+  $lifeLabel.Font = $fontSmall
+  $lifeLabel.ForeColor = $violet
+  $lifeLabel.Location = New-Object System.Drawing.Point(14, 116)
+  $lifeLabel.Size = New-Object System.Drawing.Size(240, 28)
+  if ([string]::IsNullOrWhiteSpace($life)) { $lifeLabel.Visible = $false }
   $apply = New-Btn $applyText $true
   $apply.Name = 'apply'
   $apply.Size = New-Object System.Drawing.Size(148, 34)
@@ -438,7 +464,7 @@ function Build-Card($parent, [string]$title, [string]$body, [string]$status, [st
   $revert.Size = New-Object System.Drawing.Size(148, 34)
   if ([string]::IsNullOrWhiteSpace($applyText)) { $apply.Visible = $false } else { $apply.Tag = $onApply; $apply.Add_Click($script:OnCardClick) }
   if ([string]::IsNullOrWhiteSpace($revertText)) { $revert.Visible = $false } else { $revert.Tag = $onRevert; $revert.Add_Click($script:OnCardClick) }
-  $box.Controls.AddRange(@($t, $d, $s, $apply, $revert))
+  $box.Controls.AddRange(@($badge, $t, $d, $s, $lifeLabel, $apply, $revert))
   $box.Add_SizeChanged({
     $w = $this.ClientSize.Width
     $btnW = 148
@@ -454,9 +480,10 @@ function Build-Card($parent, [string]$title, [string]$body, [string]$status, [st
       $revertBtn.Location = New-Object System.Drawing.Point($x, 40)
     }
     $textW = [Math]::Max(120, $x - 22)
-    $this.Controls['title'].Width = $textW
+    $this.Controls['title'].Width = [Math]::Max(80, $textW - 50)
     $this.Controls['body'].Width = $textW
     $this.Controls['status'].Width = $textW
+    $this.Controls['life'].Width = $textW
   })
   $parent.Controls.Add($box)
   return $box
@@ -473,10 +500,47 @@ function Place-Content {
   if ($script:Chart) { $script:Chart.Invalidate() }
   if ($script:GameList) { $script:GameList.Height = [Math]::Max(320, $script:Content.ClientSize.Height - 70) }
 }
-function Owned-Label([string]$id, [string]$live) {
+function Owned-Label([string]$id, [string]$live, [string]$life = 'Megmarad az X után is') {
   $t = Get-Tweak $id
-  if ($t -and $t['applied']) { return "$live   ·   visszaállítható" }
-  return $live
+  if ($t -and $t['applied']) { return "BE|$life|$live" }
+  return "KI|$life|$live"
+}
+function Get-ActiveSummary {
+  $map = @{
+    gamemode = 'Játékmód'
+    gamedvr = 'Háttérfelvétel ki'
+    mouse = 'Egérgyorsítás ki'
+    gpu = 'GPU-ütemezés'
+    power = 'Energiaséma'
+    cpumax = 'Processzor plafon'
+    nagle = 'Nagle ki'
+    throttle = 'Hálózati fojtás ki'
+    sysmain = 'SysMain szünet'
+    mmcss = 'Játék prioritás'
+    nvpstate = 'NVIDIA P-state ki'
+    gpupower = 'GPU plafon'
+    dns = 'DNS'
+    aspm = 'PCIe és USB alvás ki'
+  }
+  $state = Get-State
+  $stay = New-Object System.Collections.Generic.List[string]
+  foreach ($k in @($state.tweaks.Keys)) {
+    $item = $state.tweaks[$k]
+    if ($item -and $item['applied']) {
+      $name = if ($map.ContainsKey([string]$k)) { $map[[string]$k] } else { [string]$k }
+      if ($k -eq 'dns' -and $item['choice']) { $name = "DNS $($item['choice'])" }
+      $stay.Add($name) | Out-Null
+    }
+  }
+  $live = New-Object System.Collections.Generic.List[string]
+  if ($script:TimerOn) { $live.Add('0,5 ms időzítő') | Out-Null }
+  $watch = @($state.watch | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ($watch.Count -gt 0) { $live.Add(('játékfigyelés: ' + ($watch -join ', '))) | Out-Null }
+  $lines = @()
+  if ($stay.Count -eq 0) { $lines += 'Megmaradó: még nincs.' } else { $lines += ('Megmaradó, az X után is: ' + ($stay -join '  ·  ')) }
+  if ($live.Count -eq 0) { $lines += 'Csak a tálcán: még nincs. Az X nem állítja le a VOLT-ot.' }
+  else { $lines += ('Csak amíg a VOLT a tálcán fut: ' + ($live -join '  ·  ')) }
+  return ($lines -join [Environment]::NewLine)
 }
 
 function Show-Page([string]$id) {
@@ -521,6 +585,13 @@ function Build-Home {
     "Energiaséma: $($scheme.name)"
   ) -join [Environment]::NewLine
   $script:Content.Controls.Add($info)
+  $active = New-Object System.Windows.Forms.Label
+  $active.Tag = 'wide'
+  $active.Height = 68
+  $active.Font = $fontBold
+  $active.ForeColor = $green
+  $active.Text = Get-ActiveSummary
+  $script:Content.Controls.Add($active)
 
   $script:Chart = New-Object System.Windows.Forms.Panel
   $script:Chart.Height = 230
@@ -583,7 +654,7 @@ function Build-Home {
   $hint.Size = New-Object System.Drawing.Size(520, 120)
   $hint.Font = $font
   $hint.ForeColor = $muted
-  $hint.Text = "A kör a Windows játékmódját kapcsolja. A Játékok oldalon a VOLT megkeresi a telepített játékokat, és futás közben magas prioritást ad nekik. A BIOS oldal a firmware adatait mutatja, és a Windows felől állítja maximumra a processzort."
+  $hint.Text = "A zöld BE jelenti, hogy az a tétel él. A lila sor megmondja, megmarad-e, ha az X-et nyomod. Az X a tálcára teszi a VOLT-ot, nem állítja le. Teljes kilépés: jobb klikk a tálcaikonon, Kilépés."
   $row.Controls.Add($hint)
   $script:Content.Controls.Add($row)
 
@@ -691,6 +762,13 @@ function Build-Games {
   $watch.Add_Click({ Invoke-Safe { Act-OnSelected { param($g) Remember-Watch $g.Proc; Write-Log "$($g.Name) figyelve. Indítás után magas prioritást kap." } } })
   $bar.Controls.AddRange(@($scan, $prio, $aff, $watch))
   $script:Content.Controls.Add($bar)
+  $watchNote = New-Object System.Windows.Forms.Label
+  $watchNote.Tag = 'wide'
+  $watchNote.Height = 36
+  $watchNote.Font = $fontSmall
+  $watchNote.ForeColor = $violet
+  $watchNote.Text = 'A figyelt játék prioritása csak addig él, amíg a VOLT fut. Az X a tálcára teszi, nem állítja le. Kilépés a tálcaikon jobb klikkjével.'
+  $script:Content.Controls.Add($watchNote)
   $script:GameList = New-Object System.Windows.Forms.ListView
   $script:GameList.View = 'Details'
   $script:GameList.FullRowSelect = $true
@@ -752,11 +830,11 @@ function Build-Hardware {
     )
     Write-Log 'Háttérfelvétel kikapcsolva.'
   } { Revert-Id 'gamedvr'; Write-Log 'Háttérfelvétel visszaállítva.' }
-  Build-Card $script:Content '0,5 ms időzítő' 'Amíg a VOLT fut, a rendszeridőzítő 0,5 ms. Kilépéskor visszaáll.' $(if ($script:TimerOn) { 'Most: 0,5 ms' } else { 'Most: Windows alap' }) 'Bekapcsol' 'Ki' {
+  Build-Card $script:Content '0,5 ms időzítő' 'A rendszeridőzítő 0,5 ms. Ehhez a VOLT-nak futnia kell, ezért az X csak a tálcára teszi.' $(if ($script:TimerOn) { 'BE|Csak amíg a VOLT a tálcán fut|Most 0,5 ms' } else { 'KI|Csak amíg a VOLT a tálcán fut|Most a Windows alapja' }) 'Bekapcsol' 'Ki' {
     $script:TimerOn = $true
     $cur = [uint32]0
     [VoltNative]::NtSetTimerResolution(5000, $true, [ref]$cur) | Out-Null
-    Write-Log 'Időzítő 0,5 ms, amíg a VOLT nyitva van.'
+    Write-Log 'Időzítő 0,5 ms. Az X után is fut, amíg a tálcán van a VOLT.'
   } { $script:TimerOn = $false; $cur = [uint32]0; [VoltNative]::NtSetTimerResolution(5000, $false, [ref]$cur) | Out-Null; Write-Log 'Időzítő visszaállítva.' }
   $ms = Read-Reg 'HKCU:\Control Panel\Mouse' 'MouseSpeed'
   $mouseText = if ($ms.existed -and [string]$ms.value -eq '0') { 'Egérgyorsítás: ki' } else { 'Egérgyorsítás: be' }
@@ -1001,22 +1079,22 @@ function Build-Boost {
     if (-not (Confirm-Ask 'Átállítsam a játék prioritást és az MMCSS profilt?')) { return }
     Enable-Mmcss
   } { Revert-Id 'mmcss'; Write-Log 'Prioritás és MMCSS visszaállítva.' }
-  Build-Card $script:Content 'GPU fogyasztási plafon' $clock 'A kártya saját maximuma, nem egy fix watt' 'Plafon' 'Vissza' { Set-GpuPowerMax } { Restore-GpuPower }
+  Build-Card $script:Content 'GPU fogyasztási plafon' 'A kártya saját gyári maximuma, nem egy fix watt. Újraindításig megmarad.' (Owned-Label 'gpupower' $clock) 'Plafon' 'Vissza' { Set-GpuPowerMax } { Restore-GpuPower }
   Build-Card $script:Content 'NVIDIA P-state ki' 'Ha NVIDIA van a gépben, a meghajtó nem lépteti le a kártyát. AMD vagy Intel kártyán ez a gomb hibát ír, és nem nyúl semmihez.' (Owned-Label 'nvpstate' 'Csak NVIDIA meghajtó') 'Bekapcsol' 'Vissza' {
     if (-not (Confirm-Ask 'Kikapcsoljam az NVIDIA dinamikus P-state-et? Újraindítás kellhet.')) { return }
     Enable-NvidiaPstate
   } { Revert-Id 'nvpstate'; Write-Log 'NVIDIA P-state visszaállítva.' }
   $dnsNow = Get-Tweak 'dns'
-  $dnsText = if ($dnsNow -and $dnsNow['choice']) { "Most: $($dnsNow['choice'])" } else { 'Most: a rendszer vagy a router DNS-e' }
-  Build-Card $script:Content 'DNS Cloudflare' '1.1.1.1 és 1.0.0.1 minden aktív adapteren. A korábbit elmenti.' $dnsText 'Beállít' 'Vissza' {
+  $dnsText = if ($dnsNow -and $dnsNow['choice']) { "Most: $($dnsNow['choice'])" } else { 'Most a rendszer vagy a router DNS-e' }
+  Build-Card $script:Content 'DNS Cloudflare' '1.1.1.1 és 1.0.0.1 minden aktív adapteren. A korábbit elmenti.' $(if ($dnsNow -and $dnsNow['choice'] -eq 'cloudflare') { "BE|Megmarad az X után is|$dnsText" } else { "KI|Megmarad az X után is|$dnsText" }) 'Beállít' 'Vissza' {
     if (-not (Confirm-Ask 'A Cloudflare DNS-t állítsam be az aktív adapterekre?')) { return }
     Set-ChosenDns 'cloudflare'
   } { Revert-Dns }
-  Build-Card $script:Content 'DNS Google' '8.8.8.8 és 8.8.4.4. Ugyanígy menti a régit.' $dnsText 'Beállít' 'Vissza' {
+  Build-Card $script:Content 'DNS Google' '8.8.8.8 és 8.8.4.4. Ugyanígy menti a régit.' $(if ($dnsNow -and $dnsNow['choice'] -eq 'google') { "BE|Megmarad az X után is|$dnsText" } else { "KI|Megmarad az X után is|$dnsText" }) 'Beállít' 'Vissza' {
     if (-not (Confirm-Ask 'A Google DNS-t állítsam be az aktív adapterekre?')) { return }
     Set-ChosenDns 'google'
   } { Revert-Dns }
-  Build-Card $script:Content 'DNS Quad9' '9.9.9.9 és 149.112.112.112.' $dnsText 'Beállít' 'Vissza' {
+  Build-Card $script:Content 'DNS Quad9' '9.9.9.9 és 149.112.112.112.' $(if ($dnsNow -and $dnsNow['choice'] -eq 'quad9') { "BE|Megmarad az X után is|$dnsText" } else { "KI|Megmarad az X után is|$dnsText" }) 'Beállít' 'Vissza' {
     if (-not (Confirm-Ask 'A Quad9 DNS-t állítsam be az aktív adapterekre?')) { return }
     Set-ChosenDns 'quad9'
   } { Revert-Dns }
@@ -1208,14 +1286,42 @@ $timer.Add_Tick({
   }
 })
 $timer.Start()
+$script:AllowExit = $false
+$script:ToldTray = $false
+$script:Tray = New-Object System.Windows.Forms.NotifyIcon
+$script:Tray.Icon = [System.Drawing.SystemIcons]::Application
+$script:Tray.Visible = $true
+$script:Tray.Text = 'VOLT fut'
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$openItem = $trayMenu.Items.Add('Megnyitás')
+$exitItem = $trayMenu.Items.Add('Kilépés')
+$openItem.Add_Click({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
+$exitItem.Add_Click({ $script:AllowExit = $true; $form.Close() })
+$script:Tray.ContextMenuStrip = $trayMenu
+$script:Tray.Add_DoubleClick({ $form.Show(); $form.WindowState = 'Normal'; $form.Activate() })
 $form.Add_FormClosing({
-  $timer.Stop()
-  if ($script:TimerOn) {
-    $cur = [uint32]0
-    try { [VoltNative]::NtSetTimerResolution(5000, $false, [ref]$cur) | Out-Null } catch {}
+  param($sender, $e)
+  if (-not $script:AllowExit) {
+    $e.Cancel = $true
+    $form.Hide()
+    if (-not $script:ToldTray) {
+      $script:Tray.BalloonTipTitle = 'VOLT'
+      $script:Tray.BalloonTipText = 'A háttérben fut. Az időzítő és a játékfigyelés így marad. Kilépés: jobb klikk, Kilépés.'
+      $script:Tray.ShowBalloonTip(3000)
+      $script:ToldTray = $true
+    }
+    Write-Log 'Az ablak a tálcára került. A VOLT tovább fut.'
+  } else {
+    $timer.Stop()
+    if ($script:TimerOn) {
+      $cur = [uint32]0
+      try { [VoltNative]::NtSetTimerResolution(5000, $false, [ref]$cur) | Out-Null } catch {}
+    }
+    $script:Tray.Visible = $false
+    $script:Tray.Dispose()
   }
 })
 
-Write-Log 'VOLT 2 elindult. Védelmet, tűzfalat, Windows Update-et és BIOS-chipet nem ír.'
+Write-Log 'VOLT elindult. A zöld BE a bekapcsolt tétel. Az X a tálcára teszi, nem állítja le.'
 Show-Page 'home'
 [System.Windows.Forms.Application]::Run($form)
